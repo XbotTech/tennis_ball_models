@@ -1,0 +1,14 @@
+# This repository is a code-only release. Keep inputs and run products external.
+*
+!*/
+!*.py
+!*.md
+!requirements.txt
+!licenses/*.txt
+!.gitignore
+__pycache__/
+.venv/
+.runs/
+runs/
+data/
+outputs/

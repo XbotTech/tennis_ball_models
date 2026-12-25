@@ -1,0 +1,43 @@
+# Tennis Ball Models
+
+这个仓库提供两套可独立运行的网球模型代码。训练、推理、评估和 ONNX 导出均从本仓库执行。数据、初始化权重、部署权重和实验结果留在原服务器。
+
+| 模型 | 输入 | 输出 | 入口 |
+| --- | --- | --- | --- |
+| Joint4 合并 TCN | 30 fps 球心轨迹、可见性、场地四角 | 击球、落地、回合、截击和三维轨迹 | [TCN 使用说明](tcn/README.md) |
+| SlowFast R50 | 击球附近连续 8 帧的 RGB 裁剪 | 六类技术动作及正反手。结合 TCN 的截击分数可得到八类动作 | [SlowFast 使用说明](slowfast/README.md) |
+
+## 首次运行
+
+在有数据读取权限的 Linux 机器上执行。以下命令使用原服务器的 Python 3.12 环境。新机器可使用 Python 3.12 虚拟环境，安装与 GPU 驱动匹配的 PyTorch 和 `requirements.txt` 中的依赖。训练需要 CUDA，SlowFast 还需要 BF16 和 NCCL。仅做 CPU 推理时可用 `onnxruntime` 替换 `onnxruntime-gpu`，同一新环境只安装其中一种。
+
+```bash
+git clone https://github.com/XbotTech/tennis_ball_models.git
+cd tennis_ball_models
+export PATH=/mnt/data_7t/chenpeng/miniforge3/envs/swift/bin:$PATH
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+python tcn/check.py
+python slowfast/check.py
+```
+
+如果只使用一个模型，只需运行对应检查。自建环境可执行 `python -m pip install -r requirements.txt`。原服务器验证环境使用 PyTorch 2.11、NumPy 2.5、SciPy 1.18、ONNX 1.22 和 Pillow 13。
+
+## 数据访问
+
+两个模型沿用相同的 273 条训练视频和 54 条验证视频。训练集含 246 条 TSM 数据源视频及 27 条完整比赛，验证集对应 41 条和 13 条。TSM 在此只表示数据来源。10 条实拍用于动作组合评测。
+
+| 环境变量 | 默认服务器目录 |
+| --- | --- |
+| `TCN_ROOT` | `/mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog_tcn` |
+| `SLOWFAST_ROOT` | `/mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog` |
+
+公开仓库不提供服务器访问权限。使用已有授权账号直接在服务器运行，或将对应目录以只读方式挂载到本地，保持目录层级及相对软链接，再将环境变量设为挂载点。代码只读取文档列出的数据与模型文件，不导入服务器旧仓库中的 Python 模块。若检查出现 PermissionError，请由数据管理员核对目录遍历和文件读取权限。不要把私有数据或凭据提交到 Git。
+
+## 复现范围
+
+- TCN 从冻结的 Joint3 和已审核的训练窗口出发，重新构造特征、训练 Joint4 新增模块、合并并校验模型。
+- SlowFast 从已训练的 crop64 基线出发，读取八帧窗口，全模型微调并按验证集选模。
+- 输入从模型所需的轨迹或 RGB 窗口开始。视频解码、检测器训练、场地标定和人工标注系统在本仓库范围之外。
+- 默认推理使用服务器当前权重。训练写入指定的新目录，评估或推理新权重时请显式传入路径。实拍测试与训练数据保持分离。
+
+参见 [第三方声明](NOTICE.md)。
