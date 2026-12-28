@@ -1,0 +1,114 @@
+# ============================================================================
+# MuSGD 实验：**基于 v4 的训练配方** + 全量数据集
+#
+# 目的：在尽量接近 v4 的条件下比较 AdamW vs MuSGD。
+#   - 沿用 v4：wbce、color_jitter + hflip、AdamW 时代的 lr=1e-3、
+#     weight_decay=1e-4、cosine、40 epoch、每卡 batch=8
+#   - 只把 optimizer 换成 **musgd**（其余超参与 v4 一致）
+#   - **不加** consistency / smooth / occlusion / EMA，保持单变量
+#
+# 数据：把当前 512x288 数据集**全部**加上
+#   train: gridtracknet + racketvision + train/tennis_games_20261010_event
+#          + tracknetv1(g1-7) + train_tennis_v1
+#   val  : tracknetv1 g8-10 + val/tennis_games_20261010_event + val/gameset
+#   prf.extra 同时挂 event_test 和 gameset，best 按三集合并口径选。
+#
+# best 选择：negFP = FP2/(TN+FP2) <= 0.10，避免选出「高召回但无球帧乱报」的权重；
+# 被约束挡掉的最高 F1 会另存 best_f1_unconstrained.pt。
+#
+# ⚠️ v4 原配置用 tmp/weights/wasb_tennis_best.pth.tar（官方预训练），本机已无该文件，
+#    因此改为从 v4 best（epoch 9）继续；这也是近期所有 run 的统一起点。
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29518 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_512_v4_musgd_all.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 288
+  width: 512
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  init_from: inputs/wasb_512_v4_finetune/best.pt
+  init_from_key: model
+
+data:
+  trainset:
+    - data/tennis_512x288/train/gridtracknet
+    - data/tennis_512x288/train/racketvision
+    - data/tennis_512x288/train/tracknetv1
+    - data/tennis_512x288/train/train_tennis_v1
+  valset:
+    - data/tennis_512x288/val/tracknetv1/game8
+    - data/tennis_512x288/val/tracknetv1/game9
+    - data/tennis_512x288/val/tracknetv1/game10
+    - data/tennis_512x288/val/261127
+    - data/tennis_512x288/val/gameset
+  prf:
+    root: data/tennis_512x288/val/tracknetv1
+    games: [8, 9, 10]
+    extra:
+      - name: event_test
+        roots: [data/tennis_512x288/val/261127]
+      - name: gameset
+        roots: [data/tennis_512x288/val/gameset]
+  sigma: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 40
+  # 4 卡 × 每卡 batch 8 = 等效 32。
+  # 实测 4 卡 batch 8 的每 step 更快、数据加载更充分，整体 epoch 时间反而
+  # 比 2 卡 batch 32 短；显存不是瓶颈（每卡约 5GB）。
+  batch: 8
+  optimizer: musgd       # 唯一相对 v4 的改动
+  lr: 0.001              # 与 v4 相同，便于和 AdamW@1e-3 对比
+  weight_decay: 0.0001
+  momentum: 0.9          # MuSGD 默认值，显式写出便于复现
+  lr_scheduler: cosine
+  amp: true
+  # 验证 batch 固定 8：实测 8 vs 32 在 cudnn.benchmark+fp16 下会有 1-5 帧
+  # 分界样本翻转，且 batch 32 反而慢约 6%（DARK 解码是 CPU 瓶颈）。
+  eval_batch: 8
+  # GPU 批量 DARK 解码：counts/F1 与 CPU 版完全一致，MDE 差 ~1e-4（fp32 舍入）
+  eval_fast_dark: true
+  # 统一飞点率：有球帧 dist(pred,GT)>阈值 或 无球帧 dist(pred,插值轨迹)>阈值 都算飞点；
+  # flyRate = 飞点预测 / 可判定预测。best 选择只接受 flyRate <= best_max_fly_rate。
+  fly_thresh_vis: 10.0    # 有球帧：预测离 GT > 10px 算飞点
+  fly_thresh_neg: 20.0    # 无球帧：预测离插值轨迹 > 20px 算飞点
+  fly_max_gap: 10
+  best_max_fly_rate: 0.01
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true    # 4090 上约 1.6x；数值等价
+  log_interval: 100
+  val_every: 1
+  log_color: true        # 总指标 ANSI 高亮；日志被 grep 时改成 false
+  # early stopping：连续 patience 轮没有超过 min_delta 的合并 F1 提升就停
+  early_stop_patience: 8
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 10
+
+loss:
+  name: wbce
+  weight: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_512_v4_musgd_all

@@ -1,0 +1,66 @@
+# 从 16f rectifier 微调成「linear base + residual」。
+#
+# - 数据：merged_bounce 全部 213 个 clip，seq16，在线随机 mask；
+# - event_center_prob 0.2：20% 事件窗口 + 普通窗口；
+# - train_stride 4：所有 clip 都参与，窗口按 stride 4 采样，控制训练时间；
+# - 训练时用 per-class loss 权重（event/ordinary 各占一半），不丢数据；
+# - 模型：LinearResidualRectifier，复用 v5 seq16 的 U-Net 编码器；
+#   残差头 zero-init，初始输出严格等于线性插值；
+# - 第一版只 MSE，不加 RLE。
+#
+#   .venv/bin/python -m ball_detect.engine.train_rectifier \
+#       --config configs/tennis/wasb_rectifier_seq16_linear_v1.yaml --device cuda:0
+
+data:
+  manifest: inputs/rectifier_data/merged_bounce/manifest.json
+  seq_len: 16
+  train_stride: 4
+  val_stride: 16
+  exclude_sources: [racketvision]
+
+  mask_mode: event_mixed
+  event_center_prob: 0.2
+  bounce_mask_prob: 0.7
+  bounce_mask_span: [1, 5]
+  event_context: 4
+  event_types: [bounce]
+  event_jitter: 4
+  extra_mask_prob: 0.5
+  mask_ratio: 0.3
+  contiguous_prob: 0.7
+  mask_max_gap: 10
+  mask_edge_prob: 0.2
+  mask_max_cover: 12
+
+  use_real_mask: true
+  augment_random_mask: true
+  val_ratio: 0.2
+
+model:
+  linear_residual: true
+  init_from: inputs/wasb_rectifier_seq16_v5_contig/best.pt
+  width: 32
+  dilated: false
+
+train:
+  epochs: 15
+  batch: 64
+  optimizer: adam
+  lr: 0.0001
+  weight_decay: 0.0
+  lr_scheduler: step
+  step_size: 5
+  gamma: 0.1
+  amp: true
+  workers: 4
+  seed: 0
+  device: auto
+  log_interval: 50
+  grad_clip: 1.0
+  loss:
+    type: mse
+    res_reg: 0.5          # 残差 L2，防止偏离线性太远
+
+output:
+  project: runs/tennis
+  name: wasb_rectifier_seq16_linear_v1

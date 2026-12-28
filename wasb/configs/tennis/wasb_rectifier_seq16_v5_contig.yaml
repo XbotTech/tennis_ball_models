@@ -1,0 +1,48 @@
+# Rectifier v5-contig —— 在 TrackNetV3 InpaintNet 基础上把训练 mask 改成
+# 「散点 + 连续空洞」混合，贴近推理/线上分布。
+#
+# 动机：v5 原版训练只用逐帧伯努利散点（mask_ratio=0.3），而推理补的是连续空洞；
+# 模型因此只学会"抄左右邻居"，在 val 上打不过线性插值。这里让训练也大量见到
+# 连续空洞（长度 1..10，含贴窗口边缘的段），迫使模型学习运动外推。
+#
+# 训练：python -m ball_detect.engine.train_rectifier --config 本文件 --device cuda:4
+# 评测：python -m ball_detect.tools.eval_rectifier --manifest ... --rectifier-checkpoint ...
+
+data:
+  manifest: inputs/rectifier_data/wasb_preds_v5/manifest.json
+  seq_len: 16
+  train_stride: 1
+  val_stride: 16
+  mask_ratio: 0.3        # 散点模式的逐帧概率
+  mask_mode: mixed       # scatter / contiguous / mixed
+  contiguous_prob: 0.7   # mixed 模式下抽连续段的概率
+  mask_max_gap: 10       # 与 infer_heatmap --rectify-max-gap 对齐
+  mask_edge_prob: 0.2    # 连续段贴窗口首/尾的概率（模拟视频开头和窗口边界）
+  mask_max_cover: 12     # 单窗口最多挖掉的帧数，保证至少 4 帧上下文
+  val_ratio: 0.1
+  use_real_mask: false   # 训练仍只用随机 mask（TrackNetV3 口径）
+  augment_random_mask: true
+
+model:
+  in_dim: 3
+  width: 32
+
+train:
+  epochs: 60
+  batch: 64
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0
+  lr_scheduler: step
+  step_size: 20
+  gamma: 0.1
+  amp: true
+  workers: 4
+  seed: 0
+  device: auto
+  log_interval: 50
+  grad_clip: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_rectifier_seq16_v5_contig

@@ -1,0 +1,108 @@
+# 19T 复核标签，官方 WASB 预训练初始化，四卡常规随机采样。
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  letterbox_halfpixel: true  # 旧缓存按原始尺寸转到像素中心，再生成热图
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+data:
+  require_consecutive: true
+  trainset:
+    - data/tennis_640x360_refine/train/gridtracknet
+    - data/tennis_640x360_refine/train/racketvision
+    - data/tennis_640x360_refine/train/tracknetv1        # game1-7
+    - data/tennis_640x360_refine/train/train_tennis_v1
+    - data/tennis_640x360_refine/train/train_tennis_sv/261022
+    # 2026-12-21 排除重复事件片段，仅沿用下列五段。
+    # 261127 完整比赛：仅保留漏检片段（按 miss_candidates 片段 mask 过 usable，其余帧 usable=0）
+    - data/tennis_640x360_refine/train/261127/261127_049
+    - data/tennis_640x360_refine/train/261127/261127_050
+    - data/tennis_640x360_refine/train/261127/261127_052
+    - data/tennis_640x360_refine/train/261127/261127_053
+    - data/tennis_640x360_refine/train/261127/261127_054
+  valset:
+    - data/tennis_640x360_refine/val/tracknetv1/game8
+    - data/tennis_640x360_refine/val/tracknetv1/game9
+    - data/tennis_640x360_refine/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360_refine/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15          # 仅 dark 解码使用；本实验改用 concomp
+    decode: concomp
+    threshold: 0.5
+    protocol: all
+    consensus_radius: 4.0
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360_refine/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360_refine/val/gameset]
+  # 二值圆盘硬标签：只用 target_radius，不用高斯 sigma
+  target_type: binary
+  target_radius: 2.5
+  # 不启用难例采样，所有有效窗口参与每轮洗牌。
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 40
+  batch: 8
+  optimizer: adamw
+  lr: 0.0005
+  weight_decay: 0.0001
+  lr_scheduler: cosine
+  amp: true
+  grad_clip: 1.0
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  # 保存满足以下条件的最高中间帧 R@4，同时保留历史 best_f1、best_r。
+  selection_metric: center_r4
+  center_min_precision: 0.98
+  center_max_neg_fp_rate: 0.10
+  # best_max_fly_rate: 0.0125
+  workers: 4
+  fast_input: true       # exact CHW normalization for the training loader
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  val_loss_every: 5       # raw loss only, always computed on final scheduled epoch
+  parallel_eval: true     # exact serial batches, global ordered metrics, fixed cuDNN
+  eval_counts: {windows: 20570, outputs: 59700, centers: 19900, negative: 640}
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: false
+  # 连续 10 轮达标的中间帧 R@4 无提升则停；但至少跑满 20 epoch
+  early_stop_patience: 10
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 20
+
+loss:
+  name: wbce
+  weight: 1.0
+  positive_weight: 1.5   # D 方案，增强正样本，背景项保持 1.0。
+  recall:
+    enabled: false       # 关闭 Tversky
+
+output:
+  project: runs/tennis
+  name: wasb_640_refine_positive

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+export PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMPY_MADVISE_HUGEPAGE=0
+py="$PWD/.venv/bin/python"
+[[ -x "$py" ]] || py=python3
+if [[ $# == 0 ]]; then set -- help; fi
+cmd=$1
+shift
+case "$cmd" in
+  check) export CUDA_VISIBLE_DEVICES=''; exec "$py" check.py "$@" ;;
+  link) exec "$py" scripts/link_inputs.py "$@" ;;
+  verify-grid) exec bash experiments/ijkl/check.sh ;;
+  test) export CUDA_VISIBLE_DEVICES=''; exec "$py" scripts/test_suite.py "$@" ;;
+  train) module=engine.train_wasb ;;
+  queue) exec "$py" scripts/run_queue.py "$@" ;;
+  infer) module=engine.infer_heatmap ;;
+  eval) module=evaluation.heatmap_eval ;;
+  dump) module=tools.dump_wasb_predictions ;;
+  export) module=tools.export_wasb_onnx ;;
+  qat-export) module=tools.export_wasb_qat_onnx ;;
+  calib) module=tools.calib_wasb ;;
+  rknn) module=tools.convert_onnx_rknn; if [[ -x .venv-rknn/bin/python ]]; then py="$PWD/.venv-rknn/bin/python"; fi ;;
+  help|-h|--help) echo "Usage: ./wasb {link|check|verify-grid|test|train|queue|infer|eval|dump|export|qat-export|calib|rknn} [args]"; exit 0 ;;
+  *) echo "Unknown command $cmd. See ./wasb help" >&2; exit 2 ;;
+esac
+exec "$py" -m "ball_detect.$module" "$@"

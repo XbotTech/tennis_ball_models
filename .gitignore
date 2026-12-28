@@ -5,6 +5,7 @@
 !*.md
 !requirements.txt
 !licenses/*.txt
+!court_keypoints/court
 !.gitignore
 __pycache__/
 .venv/

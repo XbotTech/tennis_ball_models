@@ -1,0 +1,107 @@
+# ============================================================================
+# v5 + MuSGD + EMA @ 640x360 + 静止背景负样本加权（强版：静止区权重 = 5）
+#
+# 与 wasb_640_v5_supp_w2.yaml 的唯一差异：
+#   static_neg_weight.static_weight: 2.0 -> 5.0
+#   即 WBCE 背景项权重：运动区 = 1.0，静止区 = 5.0（不归一化）
+#   output.name -> wasb_finetune_v5_musgd_ema_640x360_supp_w5
+#
+# 其余与 640x360 baseline 完全一致（sigma=3.125、dark_blur_kernel=17、
+# MuSGD lr=1e-3、EMA、20 epoch、effective batch 32、best 受 flyRate<=1.25%
+# 约束——640/512 缩放后的门槛，等价 512 口径的 1.0%）。
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean:
+    - 0.485
+    - 0.456
+    - 0.406
+    std:
+    - 0.229
+    - 0.224
+    - 0.225
+  init_from: inputs/wasb_512_v4_finetune/best.pt
+  init_from_key: model
+data:
+  trainset:
+  - data/tennis_640x360/train/gridtracknet
+  - data/tennis_640x360/train/racketvision
+  - data/tennis_640x360/train/tracknetv1
+  - data/tennis_640x360/train/train_tennis_v1
+  - data/tennis_640x360/train/train_tennis_sv/261022
+  valset:
+  - data/tennis_640x360/val/tracknetv1/game8
+  - data/tennis_640x360/val/tracknetv1/game9
+  - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games:
+    - 8
+    - 9
+    - 10
+    dark_blur_kernel: 17
+    extra:
+    - name: event_test
+      roots:
+      - data/tennis_640x360/val/261127
+    - name: gameset
+      roots:
+      - data/tennis_640x360/val/gameset
+  sigma: 3.125
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+train:
+  epochs: 20
+  batch: 8
+  optimizer: musgd
+  lr: 0.001
+  weight_decay: 0.0001
+  momentum: 0.9
+  lr_scheduler: cosine
+  amp: true
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  # 640 分辨率下 fly_thresh 仍用 10/20px（为与 v4/v5 640 实验保持同一口径），
+  # 但同一像素阈值在 640 上对应更小的物理距离，flyRate 天然比 512 高 ~1.25x。
+  # 因此门槛按 640/512 缩放：1.0% * 1.25 = 1.25%（512 口径下等价 1.0%）。
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  early_stop_patience: 20
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 21
+loss:
+  name: wbce
+  weight: 1.0
+  static_neg_weight:
+    enabled: true
+    static_weight: 5.0
+    tau: 0.02
+    agg: max
+output:
+  project: runs/tennis
+  name: wasb_640_v5_supp_w5

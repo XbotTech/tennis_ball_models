@@ -1,0 +1,96 @@
+# Rectifier v7 —— 专门训练"事件尖点被遮住"的重建（落点 + 击球）。
+#
+# 数据：merged_20261010 的 gridtracknet + tracknetv1
+#   - 轨迹来自原始数据集的 Label.csv（人工标注，不是模型预测）
+#   - 1,390 个 bounce（人工 review）：80% 窗口围绕落点做尖点训练
+#   - 1,344 个 hit：不单独采样，作为普通轨迹参与随机抹除
+#   - 125/213 个 clip 与 WASB dump 重叠 → join 了真实预测轨和 inpaint_mask
+#   - 验证在 merged_bounce 内部按 clip 切 80/20，避免和训练集重叠
+#
+# 前置：
+#   .venv/bin/python -m ball_detect.tools.merged_to_rectifier \
+#       --merged /mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog_tcn/data/merged_20261010 \
+#       --out runs/tennis/rectifier_data/merged_bounce \
+#       --sources gridtracknet,tracknetv1 \
+#       --label-root data/tennis_512x288/train,/mnt/data_7t/xiaoshu/dataset/ball_data \
+#       --wasb-manifest inputs/rectifier_data/wasb_preds_v5/manifest.json
+#
+# 训练：
+#   .venv/bin/python -m ball_detect.engine.train_rectifier --config 本文件 --device cuda:4
+
+data:
+  manifest: inputs/rectifier_data/merged_bounce/manifest.json
+  # 不用独立 val_manifest：它和训练集有 125 个 clip 重叠，会泄漏。
+  # 改为在 merged_bounce 内部按 clip 切 80/20；125 个 join 到的 clip 自带
+  # 真实 inpaint_mask，所以验证仍然是"真实空洞"口径。
+  # val_manifest: inputs/rectifier_data/wasb_preds_v5/manifest.json
+  seq_len: 32
+  train_stride: 32
+  val_stride: 32
+  exclude_sources: [racketvision]
+
+  # 重点练 bounce：80% 窗口围绕落点，20% 普通轨迹窗口。
+  # hit 不触发尖点采样，作为普通帧参与随机抹除。
+  mask_mode: event_mixed
+  event_center_prob: 0.8
+  bounce_mask_prob: 0.7
+  bounce_mask_span: [1, 5]
+  event_context: 4
+  event_types: [bounce]
+  event_jitter: 4
+
+  # 随机抹除：尖点 mask 之外，50% 的窗口再叠一段随机空洞；
+  # 30% 没抽中尖点的窗口直接用随机空洞兜底。
+  extra_mask_prob: 0.5
+  mask_ratio: 0.3
+  contiguous_prob: 0.7
+  mask_max_gap: 10
+  mask_edge_prob: 0.2
+  mask_max_cover: 12
+
+  # 125/213 个 clip 从 WASB dump join 了真实预测轨 → 按窗口随机混用
+  gt_input_prob: 0.5
+  gt_input_noise: 0.001
+
+  val_ratio: 0.2          # 按 clip 切分，验证集不参与训练
+  # 真实空洞作为"额外"来源叠加在随机 mask 上（不是替代）；
+  # 只有 join 到的 125 个 clip 有 inpaint_mask，其余为 0。
+  use_real_mask: true
+  augment_random_mask: true
+
+model:
+  in_dim: 3
+  width: 32
+  dilated: true   # 膨胀卷积: RF 19 -> 79 帧
+
+train:
+  epochs: 60
+  batch: 64
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0
+  lr_scheduler: step
+  step_size: 20
+  gamma: 0.1
+  amp: true
+  workers: 4
+  seed: 0
+  device: auto
+  log_interval: 50
+  grad_clip: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_rectifier_v7b_merged_bounce_dilated
+
+# 每个 epoch 结束时的落点探针：固定 tennis_games_20261010_0006 的 f41，
+# 分别抹掉 ±5/4/3/2（对应 11/9/7/5 帧，含落点本身），和人工 GT 比。
+# 日志形如:  [probe f41 bounce/interp px] ±5:30.3/59.6 ±4:21.4/51.6 ...
+probe:
+  enabled: true
+  merged: /mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog_tcn/data/merged_20261010
+  gt_root: /mnt/data_7t/chenpeng/project/tools/Tennis-Ball/testset_labels
+  stem: tennis_games_20261010_0006
+  bounces: [41]
+  radii: [5, 4, 3, 2]
+  video: data/tennis/video/261010/test/tennis_games_20261010_0006.mp4

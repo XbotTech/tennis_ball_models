@@ -1,0 +1,14 @@
+# Python 3.10. Install a CUDA build of PyTorch matching the server.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.8.0+cu128
+torchvision==0.23.0+cu128
+numpy>=1.26,<3
+opencv-python>=4.8
+PyYAML>=6,<7
+tqdm
+imageio
+imageio-ffmpeg
+onnx>=1.17,<2
+onnxruntime-gpu>=1.21,<2
+# Optional QAT in this environment: coremltools==9.0
+# Use a separate Python environment for rknn-toolkit2==2.5.0.

@@ -1,0 +1,44 @@
+# Rectifier v5-contig32 —— 连续空洞 mask + 更长的时序窗口。
+#
+# 动机：16 帧窗口在 gap=10 时只剩 6 帧上下文，人造空洞测试里长 gap 的提升有限。
+# 把窗口加到 32 帧（gap 10 时上下各有 ~11 帧上下文），其余与 v5-contig 完全一致。
+# 推理端 `rectify_sequence` 会从 checkpoint 读 seq_len，无需额外参数。
+
+data:
+  manifest: inputs/rectifier_data/wasb_preds_v5/manifest.json
+  seq_len: 32
+  train_stride: 1
+  val_stride: 32
+  mask_ratio: 0.3
+  mask_mode: mixed
+  contiguous_prob: 0.7
+  mask_max_gap: 10
+  mask_edge_prob: 0.2
+  mask_max_cover: 12
+  val_ratio: 0.1
+  use_real_mask: false
+  augment_random_mask: true
+
+model:
+  in_dim: 3
+  width: 32
+
+train:
+  epochs: 60
+  batch: 64
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0
+  lr_scheduler: step
+  step_size: 20
+  gamma: 0.1
+  amp: true
+  workers: 4
+  seed: 0
+  device: auto
+  log_interval: 100
+  grad_clip: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_rectifier_seq32_v5_contig

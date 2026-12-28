@@ -1,0 +1,107 @@
+# v2：用更新后的 train_tennis_sv/261022（已移除 7 个全负 clip）和 261023 修正标签重训。
+#     其余超参、起手权重、数据 root、评测口径与 wasb_640_official_adamw40 完全一致。
+# ============================================================================
+# 实验 C：640x360 + 官方 WASB 预训练 + AdamW，40 epoch
+#
+# 与 wasb_640_v5_hardlabel_r2.5 的差别（只差优化器 + 训练长度）：
+#   - optimizer: musgd -> adamw
+#   - epochs: 20 -> 40
+#   - lr / weight_decay 不变（1e-3 / 1e-4）
+#   - early stop: patience=10，至少 20 epoch；最多 40
+#
+# 起手权重：官方 tmp/weights/wasb_tennis_best.pth.tar（与硬标签版相同）
+# 标签：二值圆盘硬标签 r=2.5（与硬标签版相同），DARK 核 K=15（须为奇数）
+# 数据、增广、评测口径完全相同。
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=... torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29569 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_official_adamw40.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  # 官方 WASB 预训练权重（只灌 hrnet）
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15          # 仅 dark 解码使用；本实验改用 concomp
+    decode: concomp               # 二值圆盘硬标签：阈值后取最大连通域质量质心（官方 WASB 口径），不用 DARK
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  # 二值圆盘硬标签：只用 target_radius，不用高斯 sigma
+  target_type: binary
+  target_radius: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 40
+  batch: 8
+  optimizer: adamw
+  # AdamW 的 lr=1e-3 对微调太大：实测 epoch 3 中段 loss 从 4e-5 爬到 5e-2，
+  # 随后权重 NaN（发散）。微调 AdamW 取 5e-4，配合 grad_clip。
+  lr: 0.0005
+  weight_decay: 0.0001
+  lr_scheduler: cosine
+  amp: true
+  grad_clip: 1.0
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  # 连续 10 轮合并 F1 无提升则停；但至少跑满 20 epoch
+  early_stop_patience: 10
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 20
+
+loss:
+  name: wbce
+  weight: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_640_official_adamw40_v2

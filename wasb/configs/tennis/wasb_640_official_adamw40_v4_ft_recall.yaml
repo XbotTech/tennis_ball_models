@@ -1,0 +1,134 @@
+# v4-ft-recall：在 v3-ft 基础上加 Tversky 召回约束（β>α，更惩罚漏检）。
+#   部署侧有多轨迹构建模块兜底误报，所以这里优先保召回：
+#   - Tversky β=0.8 / α=0.2（FN 权重是 FP 的 4 倍）
+#   - best 选择不加任何额外护栏：不看 flyRate，也不设 precision 下限，纯按合并 F1 / R 选
+#     （precision 下限的代码开关保留，config 里不启用）
+#   - lr 降到 5e-5，避免强召回项把模型带崩
+#   - 数据/超参与 v3-ft 相同（含 261127 + train_tennis_sv usable 标记）
+#   - loss.recall: Tversky(α=0.3, β=0.7)，weight 0.05（相对 WBCE 的量级）
+#   - 部署零成本：只在训练侧算，不改网络输出/解码
+# v3-ft：基于当前最好模型（wasb_640_official_adamw40_v2/best_f1.pt）加 261127 新数据微调。
+#   - 新验证集 val/261127 上的基线：P 0.9780 / R 0.9159 / F1 0.9460 / MDE 0.87
+#   - init_from: inputs/wasb_640_official_adamw40_v2/best_f1.pt (model_ema)
+#   - 新增 data/tennis_640x360/train/261127；该批 unknown 帧已在 Labels.csv 里标 usable=0，
+#     训练端 skip_unusable=True 会跳过窗口含未知帧的样本（不做负样本监督）。
+#   - lr 1e-4（源模型 5e-4）、15 epoch、早停 patience=5 / min_epochs=5。
+# v2：用更新后的 train_tennis_sv/261022（已移除 7 个全负 clip）和 261023 修正标签重训。
+#     其余超参、起手权重、数据 root、评测口径与 wasb_640_official_adamw40 完全一致。
+# ============================================================================
+# 实验 C：640x360 + 官方 WASB 预训练 + AdamW，40 epoch
+#
+# 与 wasb_640_v5_hardlabel_r2.5 的差别（只差优化器 + 训练长度）：
+#   - optimizer: musgd -> adamw
+#   - epochs: 20 -> 40
+#   - lr / weight_decay 不变（1e-3 / 1e-4）
+#   - early stop: patience=10，至少 20 epoch；最多 40
+#
+# 起手权重：官方 tmp/weights/wasb_tennis_best.pth.tar（与硬标签版相同）
+# 标签：二值圆盘硬标签 r=2.5（与硬标签版相同），DARK 核 K=15（须为奇数）
+# 数据、增广、评测口径完全相同。
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=... torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29569 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_official_adamw40.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  # 从当前最好模型 fp32 best_f1（model_ema）起手；init_from 优先于 pretrained
+  init_from: inputs/wasb_640_official_adamw40_v2/best_f1.pt
+  init_from_key: model_ema
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    # train_tennis_sv：连续 >=30 帧（1 秒）无球段已标 usable=0，训练时整窗跳过
+    - data/tennis_640x360/train/train_tennis_sv/261022
+    # 新增：审核平台 2026-11-27 第二批（52 clips / 33,399 帧，unknown 帧 usable=0）
+    - data/tennis_640x360/train/261127
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15          # 仅 dark 解码使用；本实验改用 concomp
+    decode: concomp               # 二值圆盘硬标签：阈值后取最大连通域质量质心（官方 WASB 口径），不用 DARK
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  # 二值圆盘硬标签：只用 target_radius，不用高斯 sigma
+  target_type: binary
+  target_radius: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 15
+  batch: 8
+  optimizer: adamw
+  # AdamW 的 lr=1e-3 对微调太大：实测 epoch 3 中段 loss 从 4e-5 爬到 5e-2，
+  # 随后权重 NaN（发散）。微调 AdamW 取 5e-4，配合 grad_clip。
+  lr: 0.00005
+  weight_decay: 0.0002
+  lr_scheduler: cosine
+  amp: true
+  grad_clip: 1.0
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: null   # 不约束飞点率
+  # best_min_precision: 0.95  # 先不启用 precision 护栏
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  # 连续 10 轮合并 F1 无提升则停；但至少跑满 20 epoch
+  early_stop_patience: 5
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 5
+
+loss:
+  name: wbce
+  weight: 1.0
+  # Tversky 召回约束：β>α 时 FN 权重更大，直接压漏检
+  recall:
+    enabled: true
+    weight: 0.05
+    alpha: 0.2
+    beta: 0.8
+
+output:
+  project: runs/tennis
+  name: wasb_640_official_adamw40_v4_ft_recall

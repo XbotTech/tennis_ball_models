@@ -1,0 +1,100 @@
+# ============================================================================
+# 实验 A：640x360 软标签（高斯），sigma=2.5（不按分辨率缩放）
+#
+# 目的：和 hardlabel_r2.5 对照，回答「软标签 vs 硬标签哪个更好」。
+#   - 起手权重：官方 tmp/weights/wasb_tennis_best.pth.tar（不是 v4/best.pt）
+#   - 标签：heatmap（高斯软标签），sigma=2.5
+#   - 名义目标尺寸 2.5px，与硬标签版一致；只改标签形状
+#   - DARK 调制核按 K≈6σ-1 取 15（须为奇数，与 sigma=2.5 匹配）
+#   - 其余与 wasb_640_v5_musgd_ema.yaml 完全一致：
+#     640x360、MuSGD lr=1e-3、EMA 0.999/tau=2000、20 epoch、
+#     effective batch 32、best 受 flyRate<=1.25% 约束
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=1,2,3,4 torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29567 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_v5_soft_sigma2.5.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  # 官方 WASB 预训练权重（只灌 hrnet；init_from 优先级更高，二选一）
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15          # DARK 核须为奇数；sigma=2.5 -> K≈6σ-1=14，向上取 15
+    decode: dark                  # 高斯软标签：峰值邻域 log 热图≈二次曲面，DARK 假设成立
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  target_type: heatmap            # 高斯软标签（默认）
+  sigma: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 20
+  batch: 8
+  optimizer: musgd
+  lr: 0.001
+  weight_decay: 0.0001
+  momentum: 0.9
+  lr_scheduler: cosine
+  amp: true
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  early_stop_patience: 10
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 20
+
+loss:
+  name: wbce
+  weight: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_640_v5_soft_sigma2.5

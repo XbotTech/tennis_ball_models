@@ -1,0 +1,108 @@
+# ============================================================================
+# 实验 E：640x360 + 官方 WASB 预训练 + 9 帧上下文（9-in / 9-out），AdamW 40 epoch
+#
+# 与 wasb_640_official_adamw40 的差别：
+#   - frames_in: 3 -> 9，frames_out: 3 -> 9
+#     输入窗口 = [center-4, center+4]（9 帧），输出这 9 帧各自的热图
+#   - 其余（640x360、binary r=2.5、concomp、AdamW lr=5e-4、grad_clip、增广、
+#     评测集）完全一致，方便和 3 帧 / 12 帧版对比
+#
+# 起手权重（官方 WASB，3 帧）通道扩展：
+#   - conv1: 9ch -> 27ch，旧 9ch 放到窗口中心 3 帧（center-1,center,center+1）
+#     对应通道 9..17，其余 18ch 零初始化
+#   - final_layers: 3ch -> 9ch，中心 3 帧对齐原通道 0/1/2（索引映射
+#     [0,0,0,0,1,2,2,2,2]），初始中心 3 帧等价于原 3 帧模型
+#   实现见 train_wasb._expand_frame_weights。
+#
+# ⚠️ 训练内 eval 已支持 9 帧；离线 heatmap_eval / infer_heatmap 仍写死 3 帧，
+#    训练完成后要评 9 帧模型需要再改这两个入口。
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29597 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_official_adamw40_9f.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 9
+  frames_out: 9
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  # 官方 WASB 预训练权重（3 帧）；加载时自动扩成 9 帧
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022   # 已移除 7 个全负 clip
+    - data/tennis_640x360/train/261023
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15
+    decode: concomp
+    extra:
+      # event_test 的 clip 只有 8 帧，装不下 9 帧窗口（WasbDataset 会得到 0 样本）。
+      # 需要评 event_test 的话，得先把 event clip 重建到 >=9 帧。
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  target_type: binary
+  target_radius: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 40
+  batch: 8
+  optimizer: adamw
+  lr: 0.0005
+  weight_decay: 0.0001
+  lr_scheduler: cosine
+  amp: true
+  grad_clip: 1.0
+  eval_batch: 8
+  eval_fast_dark: true          # concomp 下自动禁用
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  early_stop_patience: 10
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 20
+
+loss:
+  name: wbce
+  weight: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_640_official_adamw40_9f

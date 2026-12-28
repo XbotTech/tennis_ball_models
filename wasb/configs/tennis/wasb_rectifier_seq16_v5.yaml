@@ -1,0 +1,43 @@
+# Rectifier（轨迹修正）训练配置 —— 参考 TrackNetV3 InpaintNet 的二阶段方案。
+#
+# 前置：先用 ball_detect.tools.dump_wasb_predictions 生成
+#   inputs/rectifier_data/wasb_preds_v5/manifest.json
+#
+# 训练：python -m ball_detect.engine.train_rectifier --config 本文件
+#
+# 推理：infer_heatmap.py 加 --rectify \
+#         --rectifier-checkpoint runs/tennis/wasb_rectifier_seq16_base/best.pt
+
+data:
+  manifest: inputs/rectifier_data/wasb_preds_v5/manifest.json
+  seq_len: 16            # 与 TrackNetV3 一致
+  train_stride: 1
+  val_stride: 16         # 验证窗口不重叠
+  mask_ratio: 0.3        # 训练时随机挖掉 GT 可见帧的比例
+  val_ratio: 0.1         # 按 clip 划分 10% 验证
+  use_real_mask: false   # TrackNetV3 口径：训练只用随机 mask；真实空洞 mask 只用于验证/推理
+  augment_random_mask: true
+
+model:
+  in_dim: 3              # x, y, mask
+  width: 32              # 与 TrackNetV3 InpaintNet 一致
+
+train:
+  epochs: 60
+  batch: 64
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0
+  lr_scheduler: step     # step / cosine / none
+  step_size: 20
+  gamma: 0.1
+  amp: true
+  workers: 4
+  seed: 0
+  device: auto
+  log_interval: 50
+  grad_clip: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_rectifier_seq16_v5

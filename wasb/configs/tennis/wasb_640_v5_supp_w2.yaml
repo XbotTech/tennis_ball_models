@@ -1,0 +1,110 @@
+# ============================================================================
+# v5 + MuSGD + EMA @ 640x360 + 静止背景负样本加权（supp）
+#
+# 与 wasb_640_v5_musgd_ema.yaml 的唯一差异：
+#   - loss.static_neg_weight：WBCE 背景项逐像素加权
+#       运动区 w=1.0（与 baseline 完全一致，不削弱）
+#       静止区 w=static_weight=2.0
+#     不归一化，背景项整体最多放大 static_weight 倍。
+#   - output.name -> wasb_finetune_v5_musgd_ema_640x360_supp
+#
+# 其余完全一致：640x360、sigma=3.125、dark_blur_kernel=17、MuSGD lr=1e-3、
+# EMA 0.999/tau=2000、20 epoch、effective batch 32、best 受 flyRate<=1.25% 约束
+# （640/512 缩放后的门槛，等价 512 口径的 1.0%）。
+#
+# 数据：data/tennis_640x360，其中 train_tennis_sv/261022 已从原尺寸源重建。
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29565 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_v5_supp_w2.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  init_from: inputs/wasb_512_v4_finetune/best.pt
+  init_from_key: model
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 17
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  sigma: 3.125
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 20
+  batch: 8
+  optimizer: musgd
+  lr: 0.001
+  weight_decay: 0.0001
+  momentum: 0.9
+  lr_scheduler: cosine
+  amp: true
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  # 640 分辨率下 fly_thresh 仍用 10/20px（为与 v4/v5 640 实验保持同一口径），
+  # 但同一像素阈值在 640 上对应更小的物理距离，flyRate 天然比 512 高 ~1.25x。
+  # 因此门槛按 640/512 缩放：1.0% * 1.25 = 1.25%（512 口径下等价 1.0%）。
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  early_stop_patience: 20
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 21
+
+loss:
+  name: wbce
+  weight: 1.0
+  static_neg_weight:    # 静止区负样本加权：只改 WBCE 背景项的逐像素权重
+    enabled: true
+    static_weight: 2.0  # 静止区权重（运动区固定 1.0）；不归一化
+    tau: 0.02           # 灰度帧差 < tau 视为静止（0-1 值域）
+    agg: max            # max=|Δg(t-1,t)| 与 |Δg(t,t+1)| 取大
+
+output:
+  project: runs/tennis
+  name: wasb_640_v5_supp_w2

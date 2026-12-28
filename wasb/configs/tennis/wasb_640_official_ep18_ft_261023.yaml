@@ -1,0 +1,116 @@
+# ============================================================================
+# 微调：official_adamw40 ep18 best + 新增 261023 数据
+#
+# 起手权重：
+#   runs/tennis/wasb_640_official_adamw40/best_f1.pt（ep18，F1 0.9609）
+#   取 model_ema（训练内 eval / 最终选模用的就是 EMA 权重）
+#
+# 数据：
+#   旧 6 个训练 root + 新增 data/tennis_640x360/train/261023
+#   261023：28 clips / 12,770 帧（82.9% 有球），约 12.7k 样本，占混合后 ~10%
+#   想只适配新数据（训练更快但更容易过拟合到这一天/这几片场地）：
+#     删掉 trainset 里的前 6 行，只保留 261023 那一行。
+#
+# 与 official_adamw40 的差别：
+#   - init_from 改为 ep18 best（不是官方预训练权重）
+#   - epochs 40 -> 10，lr 5e-4 -> 1e-4（微调再降 5x；AdamW 1e-3 曾发散）
+#   - early stop patience 10 -> 5，min_epochs 20 -> 5
+#   - 标签、解码、增广、评测口径与源模型完全一致：
+#       binary r=2.5 + concomp，640x360，imagenet 归一化
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29595 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_official_ep18_ft_261023.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  # 从本仓库 run 的 checkpoint 起手；init_from 优先于 pretrained
+  init_from: inputs/wasb_640_official_adamw40/best_f1.pt
+  init_from_key: model_ema        # model = 非 EMA 权重（部署口径对照）
+
+data:
+  trainset:
+    # 旧数据：保留多样性，避免只学 261023 后遗忘（261023 约占 10% 样本）
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022
+    # 新增数据
+    - data/tennis_640x360/train/261023
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15          # 仅 dark 解码使用；本实验用 concomp
+    decode: concomp               # 二值圆盘目标 -> 阈值后最大连通域质量质心
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  # 二值圆盘硬标签：只用 target_radius，不用高斯 sigma
+  target_type: binary
+  target_radius: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 40
+  batch: 8
+  optimizer: adamw
+  # 源模型在 5e-4 下收敛；微调用 1e-4（再降 5x），配合 grad_clip。
+  # 如果 10 轮后 recall 没动、loss 下降太慢，可以改 2e-4 重跑。
+  lr: 0.0001
+  weight_decay: 0.0002
+  lr_scheduler: cosine
+  amp: true
+  grad_clip: 1.0
+  eval_batch: 8
+  eval_fast_dark: true          # concomp 下自动禁用；保留与源配置一致
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  # 微调轮数短：连续 5 轮合并 F1 无提升则停，但至少跑 5 轮
+  early_stop_patience: 5
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 5
+
+loss:
+  name: wbce
+  weight: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_640_official_ep18_ft_261023

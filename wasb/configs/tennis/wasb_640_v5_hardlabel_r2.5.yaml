@@ -1,0 +1,103 @@
+# ============================================================================
+# 实验 B：640x360 硬标签（二值圆盘），radius=2.5
+#
+# 目的：和 sigma2.5 对照，回答「软标签 vs 硬标签哪个更好」。
+#   - 起手权重：官方 tmp/weights/wasb_tennis_best.pth.tar（不是 v4/best.pt）
+#   - 标签：binary（二值圆盘硬标签，TrackNetV3 / WASB 的 binary_fixed_size 口径）
+#   - 半径 2.5px，与实验 A 的高斯 sigma=2.5 同名义尺寸；只改标签形状
+#   - sigma 在 binary 模式下不参与目标生成，保留 2.5 仅作记录
+#   - DARK 调制核按 K≈6σ-1 取 15（须为奇数）
+#   - 其余与 wasb_640_v5_musgd_ema.yaml 完全一致
+#
+# 注意：官方 TrackNetV3 / WASB 的 2.5px 是绑在 512x288 上的；本实验刻意
+#       与软标签版保持同名义尺寸 2.5，用于隔离「标签形状」这一个变量。
+#
+# 多卡运行（4 卡 × 每卡 batch 8 = 等效 32）：
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --standalone --nproc_per_node=4 \
+#       --master_port=29568 -m ball_detect.engine.train_wasb \
+#       --config configs/tennis/wasb_640_v5_hardlabel_r2.5.yaml
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  # 官方 WASB 预训练权重（只灌 hrnet；init_from 优先级更高，二选一）
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15          # 仅 dark 解码使用；本实验改用 concomp
+    decode: concomp               # 二值圆盘硬标签：阈值后取最大连通域质量质心（官方 WASB 口径），不用 DARK
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  # 二值圆盘硬标签：只用 target_radius，不用高斯 sigma
+  target_type: binary
+  target_radius: 2.5             # 圆盘半径（像素）
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  epochs: 20
+  batch: 8
+  optimizer: musgd
+  lr: 0.001
+  weight_decay: 0.0001
+  momentum: 0.9
+  lr_scheduler: cosine
+  amp: true
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: true
+  early_stop_patience: 10
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 20
+
+loss:
+  name: wbce
+  weight: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_640_v5_hardlabel_r2.5

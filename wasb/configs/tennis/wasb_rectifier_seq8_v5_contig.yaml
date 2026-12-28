@@ -1,0 +1,46 @@
+# Rectifier 8 帧窗口版本（对比 seq16）。
+#
+# 8 帧窗口：洞长限制在 1..4，保证至少 3-4 帧上下文；
+# 其余训练配方与 wasb_rectifier_seq16_v5_contig 一致（mixed mask、MSE）。
+#
+#   .venv/bin/python -m ball_detect.engine.train_rectifier \
+#       --config configs/tennis/wasb_rectifier_seq8_v5_contig.yaml --device cuda:2
+
+data:
+  manifest: inputs/rectifier_data/wasb_preds_v5/manifest.json
+  seq_len: 8
+  train_stride: 1
+  val_stride: 8
+  mask_ratio: 0.3
+  mask_mode: mixed
+  contiguous_prob: 0.7
+  mask_max_gap: 4
+  mask_edge_prob: 0.2
+  mask_max_cover: 5
+  val_ratio: 0.1
+  use_real_mask: false
+  augment_random_mask: true
+
+model:
+  in_dim: 3
+  width: 32
+
+train:
+  epochs: 60
+  batch: 64
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0
+  lr_scheduler: step
+  step_size: 20
+  gamma: 0.1
+  amp: true
+  workers: 4
+  seed: 0
+  device: auto
+  log_interval: 50
+  grad_clip: 1.0
+
+output:
+  project: runs/tennis
+  name: wasb_rectifier_seq8_v5_contig

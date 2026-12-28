@@ -5,3 +5,7 @@ scipy>=1.11,<2
 Pillow>=10,<14
 onnx>=1.17,<2
 onnxruntime-gpu>=1.21,<2
+# Court keypoints training and evaluation. ultralytics is loaded from ULTRALYTICS_ROOT.
+opencv-python>=4.8,<5
+PyYAML>=6,<7
+av>=12,<17

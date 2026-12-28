@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -eu
+code="$(cd "$(dirname "$0")" && pwd -P)"
+export COURT_ROOT="${COURT_ROOT:-/mnt/data_7t/chenpeng/project/tools/tennis_ball/court_keypoints}"
+root="$COURT_ROOT"
+tools="${TENNIS_TOOLS_ROOT:-/mnt/data_7t/chenpeng/project/tools}"
+export PYTHONPATH="$code:$code/train:$code/inference:$code/evaluation:${ULTRALYTICS_ROOT:-$tools/ultralytics-main}"
+py="${PY:-/mnt/data_7t/chenpeng/miniforge3/envs/swift/bin/python}"
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 YOLO_OFFLINE=true
+cmd="${1:-help}"
+case "$cmd" in
+  predict) shift;exec "$py" "$code/inference/court_pose_768x448_infer.py" --output-dir "$root/experiments/predictions" "$@" --model "$root/models/court_best.onnx";;
+  check) exec "$py" "$code/check.py";;
+  check-training) exec "$py" -u "$code/train/check_training.py";;
+  prepare|sample|keyframes|extra|audit|holdout|fit|video_fit|export) file="train/$cmd.py";;
+  evaluate|verify|check_retry|rank|pt_eval|mirror) file="evaluation/$cmd.py";;
+  retry) file=inference/court_retry.py;;
+  *) echo '用法：./court check | predict IMAGE [--output-dir DIR] | prepare RUN | evaluate RUN court_best | retry RUN court_best | fit RUN GPU NAME EPOCHS | video_fit RUN GPU WEIGHTS NAME EPOCHS BATCH。其他命令详见 README.md';exit 0;;
+esac
+run="${2:?请输入实验名}"
+[[ "$run" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 2
+shift 2
+dir="$root/experiments/$run"
+if [[ "$cmd" == prepare ]];then mkdir -p "$dir";fi
+cd "$dir"
+if [[ "$run" == 20261216 || "$run" == verify_20261217 ]];then echo '保留历史实验，请在新实验目录下运行。' >&2;exit 2;fi
+exec "$py" -u "$code/$file" "$@"

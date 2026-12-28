@@ -1,0 +1,133 @@
+# ============================================================================
+# WASB HRNet QAT（coremltools LinearQuantizer）@ 640x360
+#
+# 输入是 wasb_640_official_adamw40 的 fp32 best 权重，只做量化感知微调。
+# 产物：
+#   runs/tennis/wasb_640_qat/best_f1.pt        <- QAT checkpoint（含 quant 元数据）
+#   runs/tennis/wasb_640_qat/export/*.onnx     <- 静态 QDQ，喂 RKNN
+#
+# 跑法：
+#   python -m ball_detect.engine.train_wasb --config configs/tennis/wasb_640_qat.yaml
+#   导出：
+#   python -m ball_detect.tools.export_wasb_qat_onnx \
+#       --weights runs/tennis/wasb_640_qat/best_f1.pt \
+#       --output runs/tennis/wasb_640_qat/export/wasb_qat_qdq.onnx
+#   .venv-rknn/bin/python -m ball_detect.tools.convert_onnx_rknn \
+#       --onnx runs/tennis/wasb_640_qat/export/wasb_qat_qdd.onnx \
+#       --target rk3566 --output runs/tennis/wasb_640_qat/export/wasb.rknn --simulate
+#
+# 关键约束（都写进代码了，这里只是备忘）：
+#   - QAT 下关 EMA；AMP 默认 fp16（可切 bf16），每轮做 observer scale 健康检查
+#   - fake-quant 在前 fakequant_start_epoch 个 epoch 关闭，先纯 fp32 热启动
+#   - quantizer.step() 每个 iteration 调一次（不调 milestones 不推进，finalize 出坏模型）
+# ============================================================================
+
+model:
+  type: wasb_hrnet
+  frames_in: 3
+  frames_out: 3
+  height: 360
+  width: 640
+  input_mode: rgb
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  pretrained: tmp/weights/wasb_tennis_best.pth.tar
+
+quant:
+  enable: true
+  # affine = 非对称（zero_point 可非零），对应 RKNN 的 asymmetric_quantized-8
+  # 另一个可选值是 symmetric；RKNN 上 affine 已实测可用
+  scheme: affine
+  # fp32 权重来源（覆盖上面的 pretrained）：必须是同分辨率的 fp32 best
+  start_from: inputs/wasb_640_official_adamw40/best_f1.pt
+  start_from_key: model_ema
+  # 以下都是 epoch 名，代码里换算成 optimizer step 数
+  # fakequant_start_epoch 之前 fake-quant 关闭（只开观察器），先纯 fp32 热身
+  fakequant_start_epoch: 1
+  obs_stop_epoch: 5      # 冻结激活 scale
+  freeze_bn_epoch: 5     # 冻结 BN 统计
+
+data:
+  trainset:
+    - data/tennis_640x360/train/gridtracknet
+    - data/tennis_640x360/train/racketvision
+    - data/tennis_640x360/train/tracknetv1        # game1-7
+    - data/tennis_640x360/train/train_tennis_v1
+    - data/tennis_640x360/train/train_tennis_sv/261022
+  valset:
+    - data/tennis_640x360/val/tracknetv1/game8
+    - data/tennis_640x360/val/tracknetv1/game9
+    - data/tennis_640x360/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360/val/tracknetv1
+    games: [8, 9, 10]
+    dark_blur_kernel: 15
+    decode: concomp
+    extra:
+      - name: event_test
+        roots: [data/tennis_640x360/val/261127]
+      - name: gameset
+        roots: [data/tennis_640x360/val/gameset]
+  target_type: binary
+  target_radius: 2.5
+
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+
+train:
+  # QAT 是热启动微调，不需要像预训练那样长。8 epoch：
+  #   ep1 纯 fp32 热身 + 观察器收集 → ep2 起 fake-quant → ep5 冻结 scale/BN → ep6-8 定点微调
+  epochs: 8
+  # batch 8 必须配 amp: fp16 —— fp32 + fake-quant 在 batch 8 会 OOM
+  # （实测 22.9G/卡 vs fp16 的 21.5G）。fake-quant 要多存一整张激活图，这是硬开销。
+  # 注意：2026-11-24 在跑的这轮是 batch 4 + fp32 收尾（启动时读的是旧配置），
+  # 这里的值只影响之后新起的训练。
+  batch: 8
+  optimizer: adamw
+  # QAT 微调用小 lr：fake-quant 的 scale 对大步长很敏感
+  lr: 0.0001
+  weight_decay: 0.0001
+  lr_scheduler: cosine
+  # batch 8 的必需项。实测（batch 8, 360×640, fake-quant 开）：
+  #   fp32 → OOM（22.89 GB）；fp16 → 可训（21.5 GB）
+  # 省得没到"砍半"：ConvBn2d._forward_approximate 里 conv 输出要除以 fp32 的
+  # BN scale，type promotion 把它拉回 fp32，大部分激活仍是 fp32；速度也基本不变。
+  # 但省下的 1.4–3 GB 正好够 batch 8 跑起来。每轮会检查 observer scale，
+  # 出现 inf/NaN 会告警，那时再降到 batch 4 或改 bf16。
+  amp: fp16
+  grad_clip: 1.0
+  # fp32 时训练峰值 19.5G，评测再叠 6G 会 OOM；fp16 后训练约 10-11G，
+  # eval_batch 降到 4 再留一层余量
+  eval_batch: 4
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  best_max_fly_rate: 0.0125
+  workers: 4
+  seed: 0
+  device: auto
+  channels_last: false  # QAT 下关闭
+  log_interval: 100
+  ema_decay: 0.0        # QAT 下关闭
+  val_every: 1
+  # 关掉：只剩 3 个 epoch，且 ep6-8 正是冻结 scale/BN 后的关键阶段，
+  # 不能因为中间某一轮 F1 波动就提前结束
+  early_stop_patience: 0
+  early_stop_min_delta: 0.001
+  early_stop_min_epochs: 6
+
+loss:
+  name: wbce
+
+output:
+  project: runs/tennis
+  name: wasb_640_qat
