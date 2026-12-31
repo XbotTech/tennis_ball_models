@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "inference"))
 import court_pose_768x448_infer as original
 
 
-def session(path=HERE / "court18.onnx", gpu=False):
+def session(path=original.DEFAULT_MODEL, gpu=False):
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
     opts.inter_op_num_threads = 1
@@ -42,26 +42,7 @@ def decode_base(raw, shape, scale, pad):
     return obj[0]["keypoints"] if obj else []
 
 
-def decode_posts(raw, shape, scale, pad, conf=0.25):
-    h, w = shape[:2]
-    out = []
-    for q in raw:
-        i = int(q[5]) + 1
-        assert i in (17, 18)
-        x, y = (q[6:8].astype(float) - pad) / scale
-        if not (0 <= x < w and 0 <= y < h and q[4] > conf):
-            continue
-        out.append(
-            dict(
-                id=i,
-                x=float(x),
-                y=float(y),
-                valid=True,
-                detection_confidence=float(q[4]),
-                source="net_post_head",
-            )
-        )
-    return out
+decode_posts = original.decode_posts
 
 
 def infer(s, im):
@@ -81,8 +62,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("image")
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--model", type=Path, default=original.DEFAULT_MODEL)
     args = parser.parse_args()
     im = cv2.imread(args.image)
     if im is None:
         raise FileNotFoundError(args.image)
-    print(json.dumps(infer(session(gpu=args.gpu), im), indent=2, allow_nan=False))
+    print(json.dumps(infer(session(args.model, gpu=args.gpu), im), indent=2, allow_nan=False))

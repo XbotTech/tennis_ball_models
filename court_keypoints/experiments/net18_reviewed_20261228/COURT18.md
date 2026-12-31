@@ -15,11 +15,11 @@
 - court18.onnx 和 court18.torchscript.pt 均为完整模型。后者使用 torch.jit.load 加载。trial/best.pt 仅包含新增分支参数和训练信息。
 - 输入 images 是 RGB FP32 [1,3,448,768]，沿用原等比例缩放、填充值 114 和除以 255 的处理。
 - 输出 output0 [1,300,9] 保留旧 16 点所有候选，先走原解码与几何补点。net18_posts [1,2,9] 单独解码，列依次是参考框四坐标、热图峰值、类别 16 或 17、模型输入中的 x 和 y、占位值 1。取峰值大于 0.25 且还原后在画面内的点。峰值与旧分类分数含义不同。
-- 新增两点不会参与前 16 点的几何补点或竞争候选名额。使用 predict18.py 读取双输出。旧版入口会校验单输出和 16 类元数据，不能直接替换权重。
+- 新增两点不会参与前 16 点的几何补点或竞争候选名额。`court predict` 和 `predict18.py` 均可读取双输出。正式推理使用 `court_keypoints/models/court_pose_768x448_18.onnx`。
 
 ## 运行
 
-在 8x4090 的本目录中执行。CPU 推理可去掉 --gpu 参数。下列脚本仅加载候选模型。
+在 8x4090 的本目录中执行。CPU 推理可去掉 --gpu 参数。下列推理命令默认读取正式模型。测试当前实验刚导出的候选时加 `--model ./court18.onnx`。`smoke18.py` 和 `validate18.py` 固定检查当前工作目录的导出文件。
 
 ```bash
 export M=/mnt/data_7t/xiaoshu/code/tennis_ball_models/court_keypoints

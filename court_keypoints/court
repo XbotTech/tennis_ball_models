@@ -9,7 +9,7 @@ py="${PY:-/mnt/data_7t/chenpeng/miniforge3/envs/swift/bin/python}"
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 YOLO_OFFLINE=true
 cmd="${1:-help}"
 case "$cmd" in
-  predict) shift;exec "$py" "$code/inference/court_pose_768x448_infer.py" --output-dir "$root/experiments/predictions" "$@" --model "$root/models/court_best.onnx";;
+  predict) shift;exec "$py" "$code/inference/court_pose_768x448_infer.py" --output-dir "$root/experiments/predictions" "$@";;
   check) exec "$py" "$code/check.py";;
   check-training) exec "$py" -u "$code/train/check_training.py";;
   prepare|sample|keyframes|extra|audit|holdout|fit|video_fit|export) file="train/$cmd.py";;

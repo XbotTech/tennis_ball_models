@@ -45,7 +45,7 @@ for j, (i, _) in enumerate(read(D / "color_v2_261227/codecdet.json")):
     )
 assert len(rows) == 598
 old = session(base, True)
-new = session(gpu=True)
+new = session("court18.onnx", gpu=True)
 jit = torch.jit.load("court18.torchscript.pt", map_location="cuda").eval()
 
 

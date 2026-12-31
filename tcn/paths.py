@@ -32,7 +32,6 @@ CURRENT = RELEASE / "candidate/A_G.onnx"
 INFERENCE_MODEL = Path(
     os.environ.get(
         "TCN_EVENT_MODEL",
-        Path(__file__).resolve().parent
-        / "runs/20261231_net_finetune/p0/model_1232/joint4_net3.onnx",
+        Path(__file__).resolve().parent / "models/joint4_net.onnx",
     )
 ).expanduser()

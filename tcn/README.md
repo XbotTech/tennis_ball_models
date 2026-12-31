@@ -2,11 +2,19 @@
 
 在[仓库根目录](../README.md)执行。离线推理默认使用 P0（Review76 主干与原版 wider_1232 下网头）。训练和原任务评估仍以 `paths.CURRENT` 指定的六通道 A_G.onnx 为基准。仓库只分发代码和说明，权重由服务器提供。
 
-默认权重为 `tcn/runs/20261231_net_finetune/p0/model_1232/joint4_net3.onnx`，按源码位置解析。在其他环境可通过 `TCN_EVENT_MODEL` 指定已下载的同版本 ONNX，也可用 `--model` 覆盖。文件缺失时命令会明确报错。显式指定原版 A_G.onnx 时仍按原接口输出。
+## 正式模型与数据集（8x4090，2026-12-31）
+
+| 用途 | 服务器路径 |
+| --- | --- |
+| P0 正式推理 | `/mnt/data_7t/xiaoshu/code/tennis_ball_models/tcn/models/joint4_net.onnx` |
+| Review76 数据集 | `/mnt/data_7t/xiaoshu/code/tennis_ball_models/tcn/data/review76/` |
+| P0 实验归档 | `/mnt/data_7t/xiaoshu/code/tennis_ball_models/tcn/runs/20261231_net_finetune/p0/model_1232/` |
+
+正式 ONNX 的 SHA-256 为 `42df33d67963cbf93e1796f2eba8e016ead3c9c1c839e001c1eb48b42999eb2d`。默认权重按源码位置解析为 `tcn/models/joint4_net.onnx`。在其他环境可通过 `TCN_EVENT_MODEL` 指定已下载的同版本 ONNX，也可用 `--model` 覆盖。文件缺失时命令会明确报错。显式指定原版 A_G.onnx 时仍按原接口输出。
 
 ## 快速验证与推理
 
-默认数据根目录为 `/mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog_tcn`。挂载到其他位置时设置 `TCN_ROOT`。检查命令会读取外部文件、核验训练、验证和测试划分，校验 Joint3 哈希并执行 CPU 前向。
+原始训练与 `--example` 示例的默认数据根目录为 `/mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog_tcn`。挂载到其他位置时设置 `TCN_ROOT`。检查命令会读取外部文件、核验训练、验证和测试划分，校验 Joint3 哈希并执行 CPU 前向。
 
 ```bash
 python tcn/check.py
@@ -87,6 +95,19 @@ python tcn/evaluate.py --cuda --split test
 ## Review76 下网数据
 
 本地数据统一放在仓库的 `tcn/data/` 下。Review76 快照位于 `tcn/data/review76/`，其中 `official/` 保存模型及训练、验证输入，`source/` 保存源标注，`tracks/` 保存同步轨迹与标定数据。原视频和图像通过软链接引用。
+
+以下路径相对 `tcn/data/review76/`。
+
+| 文件或目录 | 用途 |
+| --- | --- |
+| `split.json`、`manifest.json` | 按视频 ID 读取训练、验证和额外实拍划分及媒体路径 |
+| `train_faults.json`、`val_faults.json` | 合并复核记录后的下网事件，训练 424 条、验证 115 条。直接下网召回率采用其中 80 条验证正例 |
+| `official/experiments/20261230_confirm76_8CGe/rect/` | `train_input.npy`、`val_input.npy`、`train_aug.npz` 和监督信息 |
+| `official/experiments/20261222_joint3d/` | `train_index.json`、`val_index.json`，用于将模型窗口映射回视频帧 |
+| `official/experiments/20261230_223127_isolate_UI4A/candidate/A_G.onnx` | P0 使用的冻结主干，单独加载时不输出下网 |
+| `tracks/`、`ball_override.json` | 球心观测、场地四角、球网四点和人工球心修正 |
+
+P0 直接复用 `tcn/runs/net_precision_r34/wider/model_1232/net_fault.pt` 的下网头，未用新增正例微调该头。复现实验还需要历史复核数据 `tcn/data/net_dynamic_r34/` 和 `tcn/runs/20261231_net/` 的训练缓存。导出的三类 ONNX 原件为 `tcn/runs/20261231_net_finetune/p0/model_1232/joint4_net3.onnx`。
 
 服务器上的 Review76 实验从 `tcn/` 目录启动，在当前终端设置 `export TCN_ROOT="$PWD/data/review76/official"`。实验脚本和输出分别保存在本地 `tcn/experiments/` 和 `tcn/runs/`，不随 Git 分发。下文的历史实验使用各自的数据版本。
 

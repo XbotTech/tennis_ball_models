@@ -2,13 +2,23 @@
 
 在仓库根目录执行下列命令，环境配置见[仓库首页](../README.md)。入口 `court` 封装数据准备、训练、评估、推理和导出；训练及导出功能完整保留。代码依赖外部 `ultralytics-main` 工程，详见下文环境变量。
 
-## 8x4090 本地数据副本
+## 正式模型与数据集（8x4090，2026-12-31）
 
-[使用本地快照和离线网带上沿两点](NET18.md)。指定 COURT_ROOT 为本工程的 court_keypoints 绝对路径后可使用本地数据和采样计划。图片与权重均为软链接。默认 16 点入口保持原样。
+| 用途 | 服务器路径 |
+| --- | --- |
+| Court18 正式推理 | `/mnt/data_7t/xiaoshu/code/tennis_ball_models/court_keypoints/models/court_pose_768x448_18.onnx` |
+| 审核后的 18 点数据集 | `/mnt/data_7t/xiaoshu/code/tennis_ball_models/court_keypoints/data/net18_reviewed_20261228/` |
+| 训练、导出和验证归档 | `/mnt/data_7t/xiaoshu/code/tennis_ball_models/court_keypoints/experiments/net18_reviewed_20261228/` |
 
-## 数据与权重
+正式 ONNX 的 SHA-256 为 `5b3dca26a4f7d097d6031d98f1a01e26b7eab09ee45335a4ea0a1d5d3637a913`。模型输入为 768×448。第 17、18 点分别为左右网柱与网带上沿的交点。详细方法见 [Court18](experiments/net18_reviewed_20261228/COURT18.md)。
 
-默认根目录为 `/mnt/data_7t/chenpeng/project/tools/tennis_ball/court_keypoints`，也可设置 `COURT_ROOT`。所有数据、权重和实验产物均留在该根目录，不随仓库分发。以下路径相对 `COURT_ROOT`，具体定义见 [paths.py](paths.py)。
+训练直接读取上述数据集的 `snapshot.json` 和原图。图像位于 `images/train/`、`images/val/`，对应的逐图标注在 `annotations/train/`、`annotations/val/`。训练 678 张、验证 54 张。已转换的 YOLO 数据在 `dataset/`，其中训练集包括镜像与重复样本。`data/net18_posts/` 保留初始预标与复核记录。
+
+## 16 点基线与历史训练数据
+
+[本地快照和离线网带估计](NET18.md)记录旧版数据准备方法。指定 `COURT_ROOT` 为本工程的 court_keypoints 绝对路径后可使用本地旧版数据和采样计划。
+
+默认根目录为 `/mnt/data_7t/chenpeng/project/tools/tennis_ball/court_keypoints`，也可设置 `COURT_ROOT`。旧版训练数据和实验产物保留在该根目录。以下路径相对 `COURT_ROOT`，具体定义见 [paths.py](paths.py)。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -16,7 +26,7 @@
 | `data/images/`、`data/images_legacy/` | 网页独立图片和早期图库原图入口 |
 | `data/sources/` | 来源映射、批次、划分、类别和 27 场训练视频的抽帧方式 |
 | `data/snapshots/` | 按日期保存的训练快照和复验快照 |
-| `models/court_best.pt`、`models/court_best.onnx` | 现用离线 YOLO26m-pose，输入 768×448，16 个点号。源权重为 `experiments/20261216/jobs/temporal/weights/epoch7.pt` |
+| `models/court_best.pt`、`models/court_best.onnx` | 原版 YOLO26m-pose，输入 768×448，16 个点号。源权重为 `experiments/20261216/jobs/temporal/weights/epoch7.pt` |
 | `models/court_best.source`、`models/SHA256SUMS` | 权重来源记录与校验和 |
 | `models/yolo26m-pose.pt`、`models/seed38.pt` | 通用起始权重、第二阶段起始权重 |
 | `experiments/20261216/` | 原实验的训练数据、抽帧池、训练记录、保留权重和原始报告 |
@@ -41,7 +51,7 @@
 ./court_keypoints/court predict /path/to/image.jpg --device cpu --output-dir /tmp/court_result
 ```
 
-`check` 校验 `models/SHA256SUMS`、772 张有效标注、43,783 个多帧样本和 969 个 YOLO 图像标签对；`check-training` 复现第二阶段采样计划并检查四个权重能否加载。`predict` 默认使用 `COURT_ROOT/models/court_best.onnx`，输出可视化图片和关键点 JSON；加 `--device 0` 可使用 CUDA。`inference/court_retry.py` 提供独立的几何复核，不依赖 ONNX。
+`check` 校验 `models/SHA256SUMS`、772 张有效标注、43,783 个多帧样本和 969 个 YOLO 图像标签对；`check-training` 复现第二阶段采样计划并检查四个权重能否加载。`predict` 默认从源码所在的 `court_keypoints/models/court_pose_768x448_18.onnx` 加载正式模型，输出可视化图片和关键点 JSON。加 `--device 0` 可使用 CUDA。需要复测 16 点基线时显式传入 `--model court_keypoints/models/court_best.onnx`。`inference/court_retry.py` 提供独立的几何复核，不依赖 ONNX。
 
 ## 数据准备与评估
 

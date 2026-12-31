@@ -1,6 +1,7 @@
-"""Standalone YOLO26m independent court-point inference (768x448, 16 point classes).
+"""Standalone court inference with the 16-point detector and optional net post head.
 
-Default weights: COURT_ROOT/models/court_best.onnx (768x448, 16 point classes).
+Default weights: court_keypoints/models/court_pose_768x448_18.onnx.
+Use --model for an alternate 18-point or legacy 16-point ONNX.
 Each box predicts one keypoint; class 0..15 maps to point ID 1..16. The legacy
 filename and single-court return format are retained for engine.py. This model
 does not group points from multiple courts. Training dataset: radial_points_v1.
@@ -15,7 +16,6 @@ Outputs: <image>_vis.jpg and <image>_keypoints.json.
 import argparse
 import ast
 import json
-import sys
 from pathlib import Path
 
 import cv2
@@ -23,10 +23,7 @@ import numpy as np
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT.parent))
-from paths import MODELS
-
-DEFAULT_MODEL = MODELS / "court_best.onnx"
+DEFAULT_MODEL = ROOT.parent / "models" / "court_pose_768x448_18.onnx"
 INPUT_HEIGHT, INPUT_WIDTH = 448, 768
 # Ordered ground-point IDs and metric positions along each painted court line.
 # Raw net endpoints 15/16 are not ground intersections and cannot anchor these lines.
@@ -59,12 +56,15 @@ def create_session(model=DEFAULT_MODEL, device="cpu"):
     inputs, outputs = session.get_inputs(), session.get_outputs()
     if len(inputs) != 1 or inputs[0].shape != [1, 3, INPUT_HEIGHT, INPUT_WIDTH] or inputs[0].type != "tensor(float)":
         raise ValueError(f"Expected FP32 input [1, 3, {INPUT_HEIGHT}, {INPUT_WIDTH}]")
-    if len(outputs) != 1 or outputs[0].shape != [1, 300, 9]:
+    if len(outputs) not in (1, 2) or outputs[0].shape != [1, 300, 9]:
         raise ValueError("Expected independent-point pose output [1, 300, 9]")
+    if len(outputs) == 2 and (outputs[1].name != "net18_posts" or outputs[1].shape != [1, 2, 9]):
+        raise ValueError("Expected net18_posts [1, 2, 9] as the second output")
+    count = 18 if len(outputs) == 2 else 16
     metadata = session.get_modelmeta().custom_metadata_map
     if (ast.literal_eval(metadata.get("kpt_shape", "None")) != [1, 3]
-            or ast.literal_eval(metadata.get("names", "{}")) != {i: f"point_{i + 1}" for i in range(16)}):
-        raise ValueError("Expected one keypoint per box and classes point_1 through point_16")
+            or ast.literal_eval(metadata.get("names", "{}")) != {i: f"point_{i + 1}" for i in range(count)}):
+        raise ValueError(f"Expected one keypoint per box and classes point_1 through point_{count}")
     return session
 
 
@@ -282,14 +282,45 @@ def assemble_court(points, kpt_conf=0.5, conf=0.25, image_shape=None):
     }]
 
 
+def decode_posts(raw, shape, scale, pad, conf=0.25):
+    h, w = shape[:2]
+    out = []
+    for q in raw:
+        i = int(q[5]) + 1
+        if i not in (17, 18):
+            raise ValueError(f"Unexpected net post ID {i}")
+        x, y = (q[6:8].astype(float) - pad) / scale
+        if not (0 <= x < w and 0 <= y < h and q[4] > conf):
+            continue
+        out.append(
+            dict(
+                id=i,
+                x=float(x),
+                y=float(y),
+                valid=True,
+                detection_confidence=float(q[4]),
+                source="net_post_head",
+            )
+        )
+    return out
+
+
 def predict(session, image, conf=0.25, kpt_conf=0.5, max_det=1):
     """Return zero or one court; max_det limits courts, never independent point boxes."""
     if not 0 <= conf <= 1 or not 0 <= kpt_conf <= 1 or max_det < 1:
         raise ValueError("Confidence thresholds must be in [0, 1] and max_det must be positive")
     tensor, scale, padding = preprocess(image)
-    prediction = session.run(None, {session.get_inputs()[0].name: tensor})[0][0]
+    outputs = session.run(None, {session.get_inputs()[0].name: tensor})
+    prediction = outputs[0][0]
     # End-to-end detections need no NMS; retain all point IDs before court assembly.
-    return assemble_court(decode_points(prediction, image.shape, scale, padding, 0), kpt_conf, conf, image.shape)
+    courts = assemble_court(decode_points(prediction, image.shape, scale, padding, 0), kpt_conf, conf, image.shape)
+    if courts and len(outputs) == 2:
+        # Post predictions never participate in the original 16-point geometry fit.
+        posts = decode_posts(outputs[1][0], image.shape, scale, padding, conf)
+        courts[0]["keypoints"].extend(posts)
+        found = {p["id"] for p in posts}
+        courts[0]["missing_keypoint_ids"].extend(i for i in (17, 18) if i not in found)
+    return courts
 
 
 def visualize(image, detections, draw_point_boxes=False):
