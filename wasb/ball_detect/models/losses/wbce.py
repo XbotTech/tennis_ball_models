@@ -9,7 +9,7 @@ _EPS = 1e-7
 
 
 def wbce_loss(y_pred: torch.Tensor, y: torch.Tensor, reduce: bool = True,
-              positive_weight: float = 1.0) -> torch.Tensor:
+              positive_weight: float | torch.Tensor = 1.0) -> torch.Tensor:
     """难例加权 BCE（照搬 TrackNetV3 ``utils/metric.py`` 公式）。
 
     正例（y≈1）权重 (1-ŷ)²，负例（y≈0）权重 ŷ²，无显式正负比例项。
@@ -24,7 +24,7 @@ def wbce_loss(y_pred: torch.Tensor, y: torch.Tensor, reduce: bool = True,
     """
     y_pred = torch.clamp(y_pred, _EPS, 1.0)
     pos = torch.square(1 - y_pred) * y * torch.log(y_pred)
-    if positive_weight != 1.0:
+    if isinstance(positive_weight, torch.Tensor) or positive_weight != 1.0:
         pos = pos * positive_weight
     loss = (-1.0) * (
         pos

@@ -147,3 +147,6 @@ python tcn/infer.py --model tcn/runs/netfault_1718/model/joint4_net_fault.onnx -
 | 全片候选总数 | 8304 | 8869 |
 
 模型主要在回合末拍附近接受监督。回合外输出是候选，不能据此直接统计失分。复测结果在 runs/independent_085 下，before 保存修改前的模型。原训练目录内的 metrics.json 和历史 val_replay.json 记录当时使用的阈值和解码方式。独立实拍没有参与拟合或选阈值。
+
+
+Web 整场回放和下网业务规则复核在应用工程离线运行。训练读取本地特征和审核数据。net_1228 的视频预览从 source/library_video 与审核目录的 media 读取。

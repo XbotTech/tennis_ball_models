@@ -6,7 +6,8 @@ from predict18 import original, decode_base, decode_posts, session
 
 torch.set_num_threads(2)
 cv2.setNumThreads(1)
-M, Y, T, D = [Path(os.environ[k]) for k in ("M", "Y", "T", "D")]
+M, Y = [Path(os.environ[k]) for k in ("M", "Y")]
+D = Path(os.environ.get("COURT_VALIDATION_DATA", M / "data/validation_598"))
 
 
 def read(p):
@@ -18,9 +19,9 @@ def sha(p):
 
 
 sel = read("selection.json")
-base = T / "models/court_pose_768x448.onnx"
+base = M / "models/court_best.onnx"
 assert (
-    sha(base) == sel["base"] == sha(M / "models/court_best.onnx")
+    sha(base) == sel["base"]
     and sha(Path("court18.onnx")) == sel["onnx"]
 )
 rows = [a for a in read(Y / "snapshot.json") if a["split"] == "val"]

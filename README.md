@@ -1,5 +1,9 @@
 # Tennis Ball Models
 
+训练工程保留数据处理、训练、逐帧验证、选模和导出。完整视频、轨迹、事件、比分和部署一致性评测在 Tennis-Ball 的 evaluation/ 运行。两边通过显式提供的模型文件和数据快照交换结果。训练无需检出应用仓库。
+
+在仓库根目录运行 python check_isolation.py 检查训练脚本、实验脚本、配置和软链接。脚本跳过历史 runs 产物与临时目录。发现应用模块导入或跨工程链接时返回非零状态。
+
 这个仓库提供四套可独立运行的网球模型代码。训练、推理、评估和 ONNX 导出均从本仓库执行。数据、初始化权重、部署权重和实验结果留在原服务器。
 
 | 模型 | 输入 | 输出 | 入口 |
@@ -20,7 +24,7 @@
 
 - **TCN** 先看 `split.json` 和 `manifest.json`。训练 273 条视频，验证 54 条。下网标注见 `train_faults.json` 和 `val_faults.json`。训练窗口与旧头来源见 [Review76 数据说明](tcn/README.md#review76-下网数据)。
 - **场地** 先看 `snapshot.json`。训练 678 张、验证 54 张。图像与标注按 `train` 和 `val` 分目录存放。另有 40 张监控图，仅作回归检查。
-- **版本管理** 实验原件保留在 `tcn/runs/` 和 `court_keypoints/experiments/`。正式 ONNX 为独立文件。网页服务在 `/mnt/data_7t/xiaoshu/code/Tennis-Ball/models/` 下使用同名部署副本。更新离线文件不会自动发布到网页。
+- **版本管理** 实验原件保留在 `tcn/runs/` 和 `court_keypoints/experiments/`。正式 ONNX 为独立文件。网页服务在 `models/weights/` 下使用同名部署副本。更新离线文件不会自动发布到网页。
 
 ## 首次运行
 

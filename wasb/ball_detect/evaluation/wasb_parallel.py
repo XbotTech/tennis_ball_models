@@ -1,4 +1,4 @@
-"""Distributed evaluation for stateless, three-output WASB. Keep serial batch boundaries."""
+"""Distributed evaluation for stateless WASB. Keep serial batch boundaries."""
 from contextlib import contextmanager
 import math
 
@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from .heatmap_eval import evaluate, _compute_fly
-from .heatmap_metrics import BallMetrics
+from .heatmap_metrics import BallMetrics, CandidateMetrics
 
 
 def batches_for_rank(size, batch, rank, world):
@@ -51,7 +51,7 @@ def ordered_records(dataset, shards, batch_size):
             clip = dataset._clips[ci]
             usable = clip.get("usable")
             row = []
-            for j in range(3):
+            for j in range(getattr(dataset, "seq_len", 3)):
                 frame = center + start + j
                 if usable is not None and not usable[frame]:
                     continue
@@ -72,13 +72,13 @@ def ordered_records(dataset, shards, batch_size):
     return [rec for row in by_index for rec in row]
 
 
-def parallel_evaluate(model, dataset, device, *, records_out, batch_size, **kwargs):
+def parallel_evaluate(model, dataset, device, *, records_out, batch_size, distributed=True, **kwargs):
     """Recompute all sequence metrics on rank zero, including cross-rank neighbors."""
     if (kwargs.get("mode") != "concomp" or kwargs.get("protocol") != "all"
             or not kwargs.get("skip_unusable") or not kwargs.get("traj_fly")
-            or dataset.seq_len != 3 or model.training):
-        raise ValueError("Parallel evaluation requires WASB eval mode, 3 frames, all/concomp")
-    rank, world = dist.get_rank(), dist.get_world_size()
+            or dataset.seq_len not in (3, 5, 7) or model.training):
+        raise ValueError("Parallel evaluation requires WASB eval mode, 3/5/7 frames, all/concomp")
+    rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
     batches = batches_for_rank(len(dataset), batch_size, rank, world)
     records, indices = [], []
     if rank:
@@ -88,14 +88,24 @@ def parallel_evaluate(model, dataset, device, *, records_out, batch_size, **kwar
                                     allow_tf32=True):
         evaluate(model, dataset, device, batch_size=batch_size, records_out=records,
                  batch_indices=batches, seen_indices=indices, **kwargs)
-    shards = [None] * world if rank == 0 else None
-    dist.gather_object((indices, records), shards, dst=0)
-    if rank:
-        return None
+    if distributed:
+        shards = [None] * world if rank == 0 else None
+        dist.gather_object((indices, records), shards, dst=0)
+        if rank:
+            return None
+    else:
+        shards = [(indices, records)]
     merged = ordered_records(dataset, shards, batch_size)
-    metrics = BallMetrics(tolerance=4.0)
+    multi = kwargs.get("match_candidates", True)
+    metrics = (CandidateMetrics if multi else BallMetrics)(tolerance=4.0)
     for r in merged:
-        metrics.add(r["pred"], r["pred"] is not None, r["gt"], r["gt_vis"])
+        if multi:
+            pts = r["candidates"]
+            if r["pred"] != (pts[0] if pts else None):
+                raise RuntimeError("Top1 and candidate list disagree")
+            metrics.add_candidates(pts, r["gt"], r["gt_vis"])
+        else:
+            metrics.add(r["pred"], r["pred"] is not None, r["gt"], r["gt_vis"])
     (metrics.fly_judged, metrics.fly_total, metrics.fly_vis,
      metrics.fly_neg, metrics.fly_unjudged) = _compute_fly(
         merged, kwargs.get("fly_thresh_vis", 10.), kwargs.get("fly_thresh_neg", 20.),

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from contextlib import nullcontext
 from ball_detect.evaluation.wasb_parallel import parallel_evaluate, synchronized_copy
 import math
@@ -36,6 +37,7 @@ from ball_detect.engine.musgd import MuSGD
 from ball_detect.engine.trainer import Trainer
 from ball_detect.evaluation.heatmap_eval import evaluate
 from ball_detect.evaluation.heatmap_metrics import merge_metrics
+from ball_detect.evaluation import wasb_nonoverlap as nonoverlap
 from ball_detect.models.backbones.hrnet import HRNet
 from ball_detect.models.postprocessors.consensus import center_metrics
 from ball_detect.engine.wasb_difficulty import ensure_table
@@ -195,9 +197,56 @@ class WasbWrapper(torch.nn.Module):
     def __init__(self, hrnet: torch.nn.Module):
         super().__init__()
         self.hrnet = hrnet
+        self.peer = None
 
     def forward(self, x):
-        return torch.sigmoid(self.hrnet(x)[0])
+        if self.training and getattr(self.hrnet, "aux_head", None) is not None:
+            maps, features = self.hrnet.forward_with_features(x)
+            return torch.sigmoid(maps[0]), torch.sigmoid(self.hrnet.aux_head(features[1]))
+        if self.training and getattr(self.hrnet,"motion_attention",None) is not None:
+            maps, motion = self.hrnet(x,with_motion=True)
+            return torch.sigmoid(maps[0]),motion
+        main = torch.sigmoid(self.hrnet(x)[0])
+        if self.training and self.peer is not None:
+            return main, torch.sigmoid(self.peer(x)[0])
+        return main
+
+
+def displacement_weights(distances, min_px, factor, edges_only=False):
+    """Return a positive-pixel multiplier, never an entire-frame loss multiplier."""
+    fast = distances >= min_px
+    if edges_only:
+        fast[:, 1:-1] = False
+    return (1. + fast.float() * (factor - 1.))[..., None, None]
+
+
+def matched_context_wbce(pred, target, base_loss, frame_weights=None):
+    """Train all real outputs. Validation loss uses only M's three common maps."""
+    if pred.ndim != 4 or pred.shape[1] not in (5, 7):
+        raise ValueError("Expected five or seven predicted heatmaps")
+    middle = pred.shape[1] // 2
+    common = pred[:, middle - 1:middle + 2]
+    if target.shape == common.shape:
+        return base_loss(common, target)
+    if pred.shape != target.shape:
+        raise ValueError("Expected matched training labels or three evaluation labels")
+    valid = target[:, :, 0, 0] >= 0
+    per_map = base_loss(pred, target.clamp_min(0), reduce=False)
+    if frame_weights is None:
+        return (per_map * valid).sum() / valid.sum().clamp_min(1)
+    weights = valid * frame_weights.view(1, pred.shape[1])
+    return (per_map * weights).sum() / weights.sum().clamp_min(1e-12)
+
+
+matched_five_wbce = matched_context_wbce  # Backward-compatible Q helper.
+
+
+def auxiliary_wbce(aux, target, base_loss):
+    # A stride-two branch samples centers 0,2,4,... Match with odd pooling.
+    pooled = torch.nn.functional.max_pool2d(target, kernel_size=3, stride=2, padding=1)
+    if aux.shape != pooled.shape:
+        raise ValueError(f"Auxiliary shape {aux.shape} != pooled target {pooled.shape}")
+    return base_loss(aux, pooled)
 
 
 def _build_optimizer(cfg: dict, params):
@@ -250,8 +299,8 @@ def _build_scheduler(cfg: dict, optimizer, start_epoch: int):
     for group in optimizer.param_groups:
         # last_epoch >= 0（resume）时 PyTorch 强制要求 initial_lr 存在，
         # 所以这里是覆盖而不是删除。
-        group["lr"] = base_lr
-        group["initial_lr"] = base_lr
+        group["lr"] = base_lr * group.get("lr_scale",1.)
+        group["initial_lr"] = group["lr"]
     if name == "cosine":
         sch = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=epochs, last_epoch=start_epoch - 1)
@@ -262,7 +311,7 @@ def _build_scheduler(cfg: dict, optimizer, start_epoch: int):
             # 才按余弦比例继续 —— 等效于每次 resume 都把 LR 重置到峰值。
             lr = base_lr * 0.5 * (1.0 + math.cos(math.pi * start_epoch / epochs))
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = lr * group.get("lr_scale",1.)
         return sch
     if name == "constant":
         return torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
@@ -292,7 +341,7 @@ def _expand_frame_weights(sd: dict, frames_in: int, frames_out: int) -> dict:
 
     conv1：9ch 权重放到窗口中心 3 帧（center-1, center, center+1）对应的通道，
            其余通道零初始化 —— 初始前向等价于原 3 帧模型，额外上下文从零学。
-    输出头：3ch 沿输出维复制 frames_out//3 份。
+    输出头以中心对齐，外侧通道从最近的边缘通道初始化。
 
     仅用于「旧 3 帧权重 -> 多帧模型」的起手加载；已经是目标形状的直接跳过。
     """
@@ -302,7 +351,7 @@ def _expand_frame_weights(sd: dict, frames_in: int, frames_out: int) -> dict:
         ck = prefix + "conv1.weight"
         if ck in sd:
             w = sd[ck]
-            if w.shape[1] == 3 * frames_in:
+            if w.shape[1] == 3 * frames_in or (frames_in in (5, 7) and w.shape[1] == 3 * frames_in + 1):
                 pass
             elif w.shape[1] == 9 and frames_in > 3:
                 new = w.new_zeros(w.shape[0], 3 * frames_in, *w.shape[2:])
@@ -323,7 +372,7 @@ def _expand_frame_weights(sd: dict, frames_in: int, frames_out: int) -> dict:
                 # 输出通道 j 对齐到原 3 帧模型的通道：
                 # 中心 3 帧（窗口索引 center-1,center,center+1）-> 原通道 0,1,2；
                 # 其余帧用最近的边缘通道，训练时再学。
-                center = frames_in // 2
+                center = frames_out // 2
                 idx = [min(max(j - (center - 1), 0), 2)
                        for j in range(frames_out)]
                 sd[hk] = w[idx].clone()
@@ -422,12 +471,17 @@ def main():
     frames_in = int(m_cfg.get("frames_in", 3))
     frames_out = int(m_cfg.get("frames_out", 3))
 
-    if frames_in != frames_out and (frames_in, frames_out) != (5, 3):
-        raise ValueError("Only symmetric windows and 5-in/3-out are supported")
-    input_context = (frames_in - frames_out) // 2
+    if frames_in != frames_out and (frames_in, frames_out) not in ((5, 3), (7, 5)):
+        raise ValueError("Expected symmetric windows, 5-in/3-out or 7-in/5-out")
+    # Matched temporal ablations keep the 5/3 sample IDs and common evaluation channels.
+    metric_frames = int(m_cfg.get("metric_frames", frames_out))
+    supervise_context = metric_frames != frames_out
+    if supervise_context and (frames_in, frames_out, metric_frames) not in ((5, 5, 3), (7, 7, 3), (7, 5, 3)):
+        raise ValueError("Unsupported context supervision and metric window")
+    input_context = (frames_in - metric_frames) // 2
     split_residual = bool(m_cfg.get("split_residual", False))
     ds_kw = dict(
-        seq_len=frames_out, input_context=input_context,
+        seq_len=metric_frames, input_context=input_context,
         height=int(m_cfg.get("height", 288)),
         width=int(m_cfg.get("width", 512)),
         sigma=float(d_cfg.get("sigma", 2.5)),
@@ -445,11 +499,22 @@ def main():
     )
     geometry = {k: ds_kw[k] for k in ("width", "height", "halfpixel")}
     loss_cfg = cfg.get("loss", {})
+    boost = loss_cfg.get("motion_positive")
+    if boost is not None:
+        if ((frames_in, frames_out, metric_frames) != (5, 5, 3)
+                or ds_kw["target_type"] != "binary" or loss_cfg.get("distillation")
+                or not 0 < float(boost["min_px"]) < math.inf
+                or not 1 < float(boost["factor"]) < math.inf
+                or not isinstance(boost.get("edges_only", False), bool)):
+            raise ValueError("motion_positive requires matched 5/5 binary maps and positive displacement")
     cons_cfg = loss_cfg.get("consistency") or {}
     pair_windows = bool(cons_cfg.get("enabled", False))
     occ_cfg = a_cfg.get("occlusion", {})
     # 遮挡/双窗口只作用于训练集；验证/指标集保持原样
     train_ds = WasbDataset(train_clips, **ds_kw, occlusion=occ_cfg,
+                           supervise_context=supervise_context,
+                           return_displacements=boost is not None,
+                           target_context=(frames_out - metric_frames) // 2,
                            fast_input=bool(t_cfg.get("fast_input", False)),
                            degradation=a_cfg.get("degradation", {}),
                            pair_windows=pair_windows, skip_unusable=True,
@@ -465,10 +530,26 @@ def main():
     eval_threshold = float(prf_cfg.get("threshold", .5))
     protocol = prf_cfg.get("protocol", "all")
     radius = float(prf_cfg.get("consensus_radius", 0.))
-    selection = t_cfg.get("selection_metric", "f1")
-    if protocol not in ("all", "center") or selection not in ("center_r4", "f1"):
+    # Explicit historical protocols and their checkpoints remain reproducible.
+    compatible = (frames_in == frames_out and frames_out in (3, 5, 7)
+                  and metric_frames == 3 and protocol == "all"
+                  and prf_cfg.get("decode") == "concomp")
+    default_metric = nonoverlap.SELECTION if compatible else "f1"
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        default_metric = (ckpt.get("early_stop") or {}).get("metric", "f1")
+    selection = t_cfg.get("selection_metric", default_metric)
+    use_full = selection == nonoverlap.SELECTION
+    if use_full:
+        if not compatible:
+            raise ValueError("nonoverlap_r4 requires equal 3/5/7 inputs and outputs, metric_frames=3, all/concomp")
+        t_cfg["selection_metric"] = selection
+        for key, default in (("nonoverlap_min_precision", .98), ("nonoverlap_max_neg_fp_rate", .10)):
+            if not 0 <= float(t_cfg.setdefault(key, default)) <= 1:
+                raise ValueError(f"{key} must be in [0, 1]")
+    if protocol not in ("all", "center") or selection not in ("center_r4", "f1", nonoverlap.SELECTION):
         raise ValueError("Invalid evaluation protocol or selection metric")
-    if radius and (frames_out != 3 or protocol != "all" or prf_cfg.get("decode") != "concomp" or radius < 0):
+    if radius and (metric_frames != 3 or protocol != "all" or prf_cfg.get("decode") != "concomp" or radius < 0):
         raise ValueError("consensus_radius requires all + concomp + three frames")
     prf_root = _abs(prf_cfg.get("root", "data/tennis/val/tracknetv1"))
     prf_games = tuple(int(g) for g in prf_cfg.get("games", [8, 9, 10]))
@@ -488,7 +569,7 @@ def main():
         raise SystemExit(
             f"prf.decode 不支持 {eval_decode}（可选 dark/softargmax/argmax/concomp）")
     val_tracknet_ds = TrackNetDataset(
-        prf_root, games=prf_games, seq_len=frames_out, input_context=input_context,
+        prf_root, games=prf_games, seq_len=metric_frames, input_context=input_context,
         height=int(m_cfg.get("height", 288)), width=int(m_cfg.get("width", 512)),
         halfpixel=bool(m_cfg.get("letterbox_halfpixel", False)))
     norm_mean = m_cfg.get("normalize", {}).get("mean", [0.485, 0.456, 0.406])
@@ -505,6 +586,24 @@ def main():
         if len(e_ds) == 0:
             raise SystemExit(f"[Error] prf.extra '{e.get('name')}' 没匹配到样本: {e_roots}")
         extra_eval.append((str(e.get("name", "extra")), e_ds, "rgb"))
+
+    eval_sets = [("main", val_tracknet_ds, normalize_eval), *extra_eval]
+    attention = m_cfg.get("motion_attention","")
+    if attention:
+        if (not use_full or not supervise_context or loss_cfg.get("name")!="wbce"
+                or boost or loss_cfg.get("distillation") or pair_windows or (cfg.get("quant") or {}).get("enable")
+                or t_cfg.get("optimizer")!="adamw" or t_cfg.get("mixup_alpha",0)):
+            raise ValueError("Use the U 5/5 attention recipe")
+        if attention=="raw":
+            for ds in (train_ds,val_ds,*(d for _,d,_ in eval_sets)):
+                ds.residual_cache = _abs(d_cfg["residual_cache"])
+    full_sets = {}
+    if use_full:
+        seen_paths = set()
+        for name, ds, _ in eval_sets:
+            if name in full_sets:
+                raise ValueError(f"Duplicate validation split: {name}")
+            full_sets[name] = nonoverlap.make_windows(ds, frames_out, seen_paths)
 
     batch = int(args.batch if args.batch is not None else t_cfg.get("batch", 8))
     # 验证 batch：forward-only + no_grad，显存远低于训练，可以把同一张卡上的
@@ -578,13 +677,52 @@ def main():
 
     # 模型 + 优化器
     norm_cfg = m_cfg.get("normalize") or {}
+    branch = m_cfg.get("feature_branch", "")
+    aux_weight = float(loss_cfg.get("multiscale_weight", 0))
+    if not 0 <= aux_weight < math.inf:
+        raise ValueError("Invalid auxiliary weight")
+    if aux_weight and (loss_cfg.get("name") != "wbce" or (cfg.get("quant") or {}).get("enable") or
+                       any((loss_cfg.get(k) or {}).get("enabled") for k in
+                           ("consistency", "suppression", "static_neg_weight"))):
+        raise ValueError("Auxiliary supervision requires standard WBCE")
     model = WasbWrapper(HRNet(
+        feature_branch=branch, auxiliary_heatmap=aux_weight > 0, motion_attention=attention,
         frames_in=frames_in, frames_out=frames_out,
         residual_input=bool(m_cfg.get("residual_input", False)), split_residual=split_residual,
         norm_mean=norm_cfg.get("mean", [0.485, 0.456, 0.406]),
         norm_std=norm_cfg.get("std", [0.229, 0.224, 0.225]))).to(device)
+    kd = loss_cfg.get("distillation")
+    teachers = []
+    if kd is not None:
+        from ball_detect.models.losses import wasb_distill as distill
+        if ((frames_in, frames_out, metric_frames) != (5, 5, 3)
+                or not supervise_context or ds_kw["target_type"] != "binary"
+                or (cfg.get("quant") or {}).get("enable") or not m_cfg.get("init_from")
+                or kd["mode"] not in ("mean", "guided", "mutual", "positive_miss", "three_frame_miss")
+                or not 0 < float(kd["weight"]) < math.inf):
+            raise ValueError("Distillation requires matched 5/5 binary heatmaps and a positive weight")
+        if kd["mode"] == "three_frame_miss" and len(kd["teachers"]) != 1:
+            raise ValueError("Expected one frozen 3/3 teacher")
+        if kd["mode"] in ("positive_miss", "three_frame_miss") and (
+                float(ds_kw["target_radius"]) != 2.5 or float(cfg["data"]["prf"]["threshold"]) != .5):
+            raise ValueError("Positive-miss distillation requires radius 2.5 and threshold 0.5")
+        if kd["mode"] == "mutual":
+            model.peer = distill.load_guide(_abs(kd["peer"]), geometry, device)
+        else:
+            if not kd["teachers"]:
+                raise ValueError("Missing distillation teachers")
+            for path in kd["teachers"]:
+                guide = distill.load_guide(_abs(path), geometry, device, t_cfg.get("channels_last", False),
+                                           frames=3 if kd["mode"] == "three_frame_miss" else 5)
+                teachers.append(guide.requires_grad_(False).eval())
     if t_cfg.get("optimizer", "adamw") == "musgd":
         optimizer = _build_musgd(t_cfg, model)
+    elif attention:
+        fast = list(model.hrnet.motion_attention.parameters())
+        ids = {id(p) for p in fast}
+        optimizer = _build_optimizer(t_cfg, [
+            dict(params=[v for v in model.parameters() if id(v) not in ids]),
+            dict(params=fast,lr_scale=float(t_cfg["attention_lr_scale"]))])
     else:
         optimizer = _build_optimizer(t_cfg, model.parameters())
 
@@ -713,12 +851,76 @@ def main():
             raise ValueError("peak requires binary targets and WBCE")
         peak_loss_fn = PeakLoss(**loss_cfg["peak"])
 
+    if supervise_context and (loss_cfg.get("name") != "wbce" or
+                              any((aux_weight, negw_enabled, supp_enabled, pair_windows,
+                                   coord_loss_fn, motion_loss_fn, smooth_loss_fn, consistency_loss_fn,
+                                   recall_loss_fn, peak_loss_fn, t_cfg.get("mixup_alpha", 0)))):
+        raise ValueError("Masked temporal training supports standalone WBCE only")
+
+    # Only the training objective changes. Keep validation loss on the three
+    # common outputs and normalize over valid labels after ignoring padding.
+    frame_weights = loss_cfg.get("frame_weights")
+    if frame_weights is not None:
+        if (not supervise_context or not isinstance(frame_weights, list)
+                or len(frame_weights) != frames_out
+                or not all(0 < float(w) < math.inf for w in frame_weights)):
+            raise ValueError("frame_weights requires one finite positive weight per supervised output")
+        frame_weights = torch.tensor(frame_weights, device=device, dtype=torch.float32)
+
     def loss_fn(pred, y, pred_prev=None, x=None):
+        if attention and isinstance(pred,tuple):
+            from ball_detect.models.motion_attention import motion_objective, hard_background
+            main,prob = pred
+            total = loss_weight * matched_context_wbce(main,y,base_loss,frame_weights)
+            valid = y[:,:,0,0]>=0
+            if loss_cfg.get("attention_weight"):
+                total = total + loss_cfg["attention_weight"] * motion_objective(prob,y,valid)
+            if loss_cfg.get("mining_weight"):
+                total = total + loss_cfg["mining_weight"] * hard_background(main,y,valid)
+            return total
+        if supervise_context:
+            if boost is not None:
+                if isinstance(y, (tuple, list)):
+                    maps, distances = y
+                    if distances.shape != maps.shape[:2] or maps.shape != pred.shape:
+                        raise ValueError("Displacement targets do not match the five heatmaps")
+                    scale = displacement_weights(distances, **boost)
+                    def weighted(p, labels, reduce=False):
+                        return base_loss(p, labels, reduce=reduce, positive_weight=pos_weight * scale)
+                    return loss_weight * matched_context_wbce(pred, maps, weighted, frame_weights)
+                if y.shape[1] != 3:
+                    raise ValueError("Missing training displacement labels")
+            def supervised(p):
+                return loss_weight * matched_context_wbce(p, y, base_loss, frame_weights)
+            # The validation loader supplies three common labels and no teacher input.
+            if kd is None or y.shape[1] == 3:
+                return supervised(pred)
+            weight = float(kd["weight"])
+            if kd["mode"] == "mutual":
+                student, peer = pred
+                to_student = distill.penalty(student, peer, y, distill.quality(peer, y) > 0)
+                to_peer = distill.penalty(peer, student, y, distill.quality(student, y) > 0)
+                return .5 * (supervised(student) + supervised(peer) + weight * (to_student + to_peer))
+            if x is None:
+                raise ValueError("Teacher training requires the same augmented input")
+            if kd["mode"] == "three_frame_miss":
+                soft, keep = distill.three_frame_missed_targets(teachers[0], x, y, pred)
+                return supervised(pred) + weight * distill.missed_penalty(pred, soft, y, keep)
+            if kd["mode"] == "positive_miss":
+                soft, keep = distill.missed_targets(teachers, x, y, pred)
+                return supervised(pred) + weight * distill.missed_penalty(pred, soft, y, keep)
+            soft, keep = distill.targets(teachers, x, y, kd["mode"] == "guided")
+            return supervised(pred) + weight * distill.penalty(pred, soft, y, keep)
+        aux = None
+        if isinstance(pred, tuple):
+            pred, aux = pred
         if negw_enabled and x is not None:
             base = wbce_neg_weighted(pred, y, motion_weight(x))
         else:
             base = base_loss(pred, y)
         total = loss_weight * base
+        if aux is not None:
+            total = total + aux_weight * auxiliary_wbce(aux, y, base_loss)
         if peak_loss_fn is not None:
             total = total + peak_loss_fn(pred, y)
         if coord_loss_fn is not None:
@@ -746,7 +948,6 @@ def main():
     quant_cfg = cfg.get("quant") or {}
     quant_enabled = bool(quant_cfg.get("enable", False))
     if args.resume:
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         prior = ckpt.get("geometry")
         if (prior is not None and prior != geometry) or (prior is None and geometry["halfpixel"]):
             raise SystemExit(f"resume 坐标配置不一致: {prior} -> {geometry}。切换映射请使用 model.init_from 微调")
@@ -755,15 +956,23 @@ def main():
             # 必须在 prepare 之后再加载，这里先跳过。
             print("resume: QAT checkpoint，权重/优化器稍后在 prepare 之后恢复")
         else:
-            model.load_state_dict(_strip_module_prefix(ckpt.get("model") or ckpt.get("model_ema")))
+            resume_state = _strip_module_prefix(ckpt.get("model") or ckpt.get("model_ema"))
+            if model.peer is not None:
+                resume_state.update(ckpt["peer_model"])
+            model.load_state_dict(resume_state)
             optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = int(ckpt.get("epoch", -1)) + 1
         # best 门槛的恢复：新 checkpoint 直接存了 best_tracking（**更新后**的门槛），
         # 原样恢复最准。旧格式（没有这个键）不播种 —— 它们的 val_metrics 只含主集
         # g8-10（约 0.98），拿来当合并口径的门槛会高得多，best 永远刷不新。
+        # A previous Top1 score is not a valid baseline for candidate recall.
+        prior_scores = ckpt.get("val_nonoverlap" if use_full else "val_center") or {}
+        if eval_decode == "concomp" and prior_scores.get("matching") != "all_candidates":
+            print("resume: 旧评测与全候选匹配口径不同，重新累计选优及早停指标")
+            args.reset_best = True
         bt = ckpt.get("best_tracking")
         if bt and not args.reset_best:
-            best.update({k: float(v) for k, v in bt.items()})
+            best.update({k: int(v) if k == "nonoverlap_epoch" else float(v) for k, v in bt.items()})
             print(f"resume: best 门槛从 best_tracking 恢复: "
                   f"{ {k: round(v, 4) for k, v in best.items()} }")
         else:
@@ -793,7 +1002,7 @@ def main():
             # 多帧模型：把旧 3 帧权重的 conv1/输出头扩成目标帧数
             sd = _expand_frame_weights(sd, frames_in, frames_out)
             # Preserve all RGB columns and zero-initialize the residual columns.
-            if bool(m_cfg.get("residual_input", False)):
+            if bool(m_cfg.get("residual_input", False)) and branch != "fusion":
                 for name in ("hrnet.conv1.weight", "conv1.weight"):
                     w = sd.get(name)
                     if w is not None and w.shape[1] == 3 * frames_in:
@@ -801,6 +1010,10 @@ def main():
                                           *w.shape[2:])
                         new[:, :3 * frames_in] = w
                         sd[name] = new
+            # Only initialize a newly attached module if the whole module is absent.
+            for prefix in ("hrnet.motion_attention.", "hrnet.motion_stem.", "hrnet.shallow_skip.", "hrnet.aux_head.", "hrnet.temporal_stem.", "hrnet.temporal_down.", "peer."):
+                if not any(k.startswith(prefix) for k in sd):
+                    sd.update({k:v for k,v in model.state_dict().items() if k.startswith(prefix)})
             missing, unexpected = model.load_state_dict(sd, strict=False)
             if missing or unexpected:
                 # 静默 mismatch 会让「基于 v5」名不副实，直接炸出来
@@ -941,7 +1154,7 @@ def main():
     stable_eval = bool(t_cfg.get("parallel_eval", False))
     distributed_eval = distributed and stable_eval
     if stable_eval and (quant_enabled or eval_decode != "concomp" or protocol != "all"
-                        or frames_in not in (3, 5) or frames_out != 3):
+                        or frames_in not in (3, 5, 7) or metric_frames != 3):
         raise ValueError("parallel_eval requires three-output, non-QAT WASB all/concomp")
     _log(f"validation ranks={world_size if distributed_eval else 1} "
          f"fixed_cudnn={stable_eval} batch={eval_batch} "
@@ -994,6 +1207,7 @@ def main():
         # QAT 模型对外已经是概率（sigmoid 在图里），评测时不要再套一次
         eval_model = raw_model if quant_enabled else raw_model.hrnet
         splits, centers, filled = {}, {}, {}
+        full_results = {}
         evaluator = parallel_evaluate if distributed_eval else evaluate
         replica = synchronized_copy(eval_model) if distributed_eval else nullcontext(eval_model.eval())
         # Serial fallback uses the same deterministic forward as parallel evaluation.
@@ -1001,7 +1215,7 @@ def main():
                                             allow_tf32=True)
                  if stable_eval and not distributed_eval else nullcontext())
         with replica as eval_model, flags:
-            for name, ds, norm in [("main", val_tracknet_ds, normalize_eval), *extra_eval]:
+            for name, ds, norm in eval_sets:
                 records = []
                 t0 = time.monotonic()
                 _log(f"eval {name} windows={len(ds)} threshold={eval_threshold} protocol={protocol}")
@@ -1012,10 +1226,19 @@ def main():
                     fast_dark=eval_fast_dark, traj_fly=True, fly_thresh_vis=fly_thresh_vis,
                     fly_thresh_neg=fly_thresh_neg, fly_max_gap=fly_max_gap,
                     already_sigmoid=quant_enabled, skip_unusable=True, records_out=records,
-                    log_every=200)
+                    # For a full-frame run keep historical sliding/center scores unchanged.
+                    match_candidates=not use_full, log_every=200)
+                if use_full:
+                    full_results[name] = parallel_evaluate(
+                        eval_model, full_sets[name], device, distributed=distributed_eval,
+                        records_out=[], normalize=norm, mode=eval_decode, threshold=eval_threshold,
+                        match_candidates=True,
+                        protocol="all", batch_size=eval_batch, traj_fly=True,
+                        fly_thresh_vis=fly_thresh_vis, fly_thresh_neg=fly_thresh_neg,
+                        fly_max_gap=fly_max_gap, already_sigmoid=quant_enabled, skip_unusable=True)
                 if rank != 0:
                     continue
-                centers[name], filled[name] = center_metrics(records, radius, frames_out // 2)
+                centers[name], filled[name] = center_metrics(records, radius, metric_frames // 2)
                 _log(f"eval {name} seconds={time.monotonic()-t0:.1f} "
                      f"outputs={len(records)} centers={centers[name].total} "
                      f"center R4={centers[name].localized_recall(4):.5f} "
@@ -1032,6 +1255,17 @@ def main():
                           negative=sum(v.neg_frames for v in centers.values()))
             if actual != expected:
                 raise RuntimeError(f"Refusing to select on incomplete validation: {actual} != {expected}")
+        if use_full:
+            full = nonoverlap.summarize(full_sets, full_results, centers)
+            full_splits = {n: nonoverlap.localized(v) for n, v in full_results.items()}
+            for name, result in [*full_splits.items(), ("TOTAL", full)]:
+                _log(f"nonoverlap {name} frames={result['frames']} "
+                     f"P4={result['p4']:.5f} R4={result['r4']:.5f} F1@4={result['f1_at_4']:.5f} "
+                     f"P2={result['p2']:.5f} R2={result['r2']:.5f} F1@2={result['f1_at_2']:.5f} "
+                     f"negFP={result['neg_fp_rate']:.5f} RMSE={result['rmse']:.5f} "
+                     f"matching=all_candidates top1_R4={result['top1_r4']:.5f} "
+                     f"multi_frames={result['multi_frames']} candidates={result['candidate_count']} "
+                     f"candidate_P4={result['candidate_p4']:.5f}")
         m = splits.pop("main")
         extra_m = splits
         center = merge_metrics(list(centers.values())).summary()
@@ -1126,6 +1360,17 @@ def main():
         stop = False
         score = center["r4"] if selection == "center_r4" else s["f1"]
         allowed = center_ok if selection == "center_r4" else True
+        if use_full:
+            score = full["r4"]
+            allowed = nonoverlap.eligible(full, t_cfg)
+            if allowed and score > best.get(selection, -1.):
+                best[selection] = score
+                best["nonoverlap_epoch"] = actual_epoch
+                to_save.append("best_nonoverlap_r4.pt")
+                marks.append(selection)
+            best_epoch = best["nonoverlap_epoch"] + 1 if selection in best else None
+            _log(f"selection={selection} windows={full['windows']} eligible={allowed} "
+                 f"best_R4={best.get(selection)} best_epoch={best_epoch}")
         if es_patience > 0:
             improved = allowed and score > es_best + es_min_delta
             if improved:
@@ -1156,7 +1401,7 @@ def main():
             "epoch": actual_epoch,
             "train_loss": train_loss,
             "val_loss": val_loss,
-            "val_metrics": s,              # 合并口径（主口径）
+            "val_metrics": s,              # 保留历史滑窗汇总
             "val_metrics_main": s_main,
             "val_metrics_extra": extra_s,
             # best_tracking 记的是**更新后**的门槛；resume 时直接恢复它，
@@ -1168,6 +1413,14 @@ def main():
                            "best_epoch": es_best_epoch},
             "optimizer": trainer.optimizer.state_dict(),
         }
+        if use_full:
+            state.update(val_nonoverlap=full, val_nonoverlap_splits=full_splits,
+                         selection_metric=selection, selection_eligible=allowed)
+            state["inference"].update(stride=frames_out, consensus_radius=0., tail="repeat_last")
+        if kd is not None and kd["mode"] == "mutual":
+            for field in ("model", "model_ema"):
+                if state[field] is not None:
+                    state["peer_" + field] = distill.split_peer(state[field])
         if quant_enabled:
             # QAT 的权重键属于 prepare() 之后的模型；导出脚本按同一份 quant 配置
             # 重建结构后再 load。model_ema 在 QAT 下恒为 None。
@@ -1185,6 +1438,20 @@ def main():
         for fname in to_save:
             _save_checkpoint(state, out_dir / fname)
         _save_checkpoint(state, out_dir / "last.pt")
+        if use_full:
+            report = dict(epoch=actual_epoch + 1, selection=selection, eligible=allowed,
+                          best_epoch=best_epoch,
+                          best_r4=best.get(selection), threshold=eval_threshold, stride=frames_out,
+                          nonoverlap=full, splits=full_splits,
+                          center=nonoverlap.localized(merge_metrics(list(centers.values()))),
+                          consensus=nonoverlap.localized(merge_metrics(list(filled.values()))),
+                          sliding=nonoverlap.localized(m_best))
+            folder = out_dir / "validation"
+            folder.mkdir(exist_ok=True)
+            target = folder / f"epoch_{actual_epoch + 1:03d}.json"
+            temp = target.with_suffix(".tmp")
+            temp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            temp.replace(target)
         _log(f"val_loss(raw)={val_loss} selected={marks} ema_updates={state['ema_updates']}")
         # ---- 日志排版：总指标首行加粗高亮，分集行固定列宽对齐 ----
         # log_color=false 可关闭 ANSI（默认 true；重定向到文件后 tail 仍能渲染）
@@ -1216,7 +1483,7 @@ def main():
             + f" ({s['fly_total']}/{s['fly_judged']})"
             + f" | negFP {s['neg_fp_rate']*100:.2f}% | frames {m_best.total}"
         )
-        _log(total_line)
+        _log(("SLIDING " if use_full else "") + total_line)
         rows = [(f"main g{prf_games[0]}-{prf_games[-1]}", s_main)]
         rows += [(name, es) for name, es in extra_s.items()]
         for name, sub in rows:
@@ -1235,12 +1502,22 @@ def main():
         trainer.should_stop = bool(stop_t.item())
 
     _log(f"config={args.config} geometry={geometry}")
+    if use_full:
+        _log(f"primary=nonoverlap_r4 matching=all_candidates stride={frames_out} tail=repeat_last "
+             f"P4>={t_cfg['nonoverlap_min_precision']} negFP<={t_cfg['nonoverlap_max_neg_fp_rate']} "
+             f"frames={sum(ds.real_count for ds in full_sets.values())} "
+             f"windows={sum(len(ds) for ds in full_sets.values())}")
     _log(f"train_clips={len(train_clips)} val_clips={len(val_clips)} "
          f"train={len(train_ds)} val={len(val_ds)} device={device}")
     # 注意 _abs() 返回的是 str，不是 Path —— 别在上面直接取 .name
     _log(f"prf(main)={Path(prf_root).name} games={list(prf_games)} "
          f"n={len(val_tracknet_ds)}"
          + "".join(f" | prf(extra)={n} n={len(d)}" for n, d, _ in extra_eval))
+    if supervise_context:
+        _log(f"{frames_in}-in/{frames_out}-out: masked outer targets, middle three metrics, center index {frames_out//2}")
+    if attention:
+        _log(f"motion_attention={attention} aux={loss_cfg['attention_weight']} mining={loss_cfg['mining_weight']} lrs={[g['lr'] for g in optimizer.param_groups]}")
+    _log(f"feature_branch={branch or 'none'} multiscale_weight={aux_weight}")
     _log(f"model={m_cfg.get('type')} frames={frames_in}/{frames_out} "
          f"input_mode={m_cfg.get('input_mode')} sigma={d_cfg.get('sigma')} "
          f"target_type={d_cfg.get('target_type', 'heatmap')} "
@@ -1322,6 +1599,8 @@ def main():
             if "ema_updates" not in ckpt:
                 _log(f"legacy EMA update count estimated at {trainer.ema.updates}")
             ema_sd = _strip_module_prefix(ckpt["model_ema"])
+            if kd is not None and kd["mode"] == "mutual":
+                ema_sd.update(ckpt["peer_model_ema"])
             loaded = 0
             for name, p in trainer.ema.module.named_parameters():
                 key = name[len("module."):] if name.startswith("module.") else name
@@ -1350,8 +1629,13 @@ def main():
             if rng.get("cuda") is not None and str(device).startswith("cuda"):
                 torch.cuda.set_rng_state(rng["cuda"], device)
     trainer.train(int(t_cfg.get("epochs", 50)) - start_epoch)
+    if use_full:
+        if selection in best:
+            _log(f"selected best_nonoverlap_r4.pt epoch={best['nonoverlap_epoch']+1} R4={best[selection]:.5f}")
+        else:
+            _log("No eligible nonoverlap checkpoint. Center and F1 checkpoints are diagnostics only.")
     _log(f"best_center_r4={best.get('center_r4')}")
-    _log(f"done. best_f1={best.get('f1', float('nan')):.4f} "
+    _log(("diagnostic " if use_full else "") + f"done. best_f1={best.get('f1', float('nan')):.4f} "
          f"best_recall={best.get('recall', float('nan')):.4f} "
          f"best_f1_flyRate={best.get('f1_fly_rate', float('nan'))*100:.2f}% -> "
          f"{out_dir / 'best_f1.pt'} / {out_dir / 'best_r.pt'}")

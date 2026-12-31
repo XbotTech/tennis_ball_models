@@ -2,7 +2,7 @@ from evaluate import *
 from mirror import merge
 def verify(tag):
  opts=ort.SessionOptions();opts.intra_op_num_threads=5;opts.inter_op_num_threads=1
- name=TENNIS_BALL/'models/court_pose_768x448.onnx'if tag=='old' else (MODELS/'court_best.onnx' if tag=='court_best' else Path(tag+'.onnx'))
+ name=BASELINE if tag=='old' else (MODELS/'court_best.onnx' if tag=='court_best' else Path(tag+'.onnx'))
  ss=ort.InferenceSession(str(name),opts,providers=['CPUExecutionProvider'])
  print(ss.get_providers(),flush=True)
  items=json.load(open('holdout.json'))

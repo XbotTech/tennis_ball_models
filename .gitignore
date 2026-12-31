@@ -13,6 +13,7 @@ __pycache__/
 runs/
 data/
 outputs/
+tmp/
 
 # Local TCN research and tool caches
 /tcn/experiments/

@@ -39,7 +39,7 @@
 | `COURT_ROOT` | `/mnt/data_7t/chenpeng/project/tools/tennis_ball/court_keypoints` | 数据、权重、实验根目录 |
 | `ULTRALYTICS_ROOT` | `/mnt/data_7t/chenpeng/project/tools/ultralytics-main` | 训练与导出使用的 ultralytics 源码 |
 | `TENNIS_BALL_DATA_ROOT` | `/mnt/data_7t/chenpeng/project/tools/Tennis-Ball_data` | `ball3d_20261216` 与 `tsm_dataset_review` 视频目录 |
-| `TENNIS_BALL_ROOT` | `/mnt/data_7t/chenpeng/project/tools/Tennis-Ball` | 仅评估 `old` 模型时使用 |
+| COURT_BASELINE_ONNX | 本项目的 models/prelabel_8768.onnx | old 使用冻结的 16 点基线，可指定独立 ONNX |
 | `COURT_AUX_ROOT` | `/mnt/data_7t/xiaoshu/dataset/ball_data/tennis/train/racketvision` | 辅助训练图片 |
 | `PY` | `/mnt/data_7t/chenpeng/miniforge3/envs/swift/bin/python` | 入口脚本解释器 |
 

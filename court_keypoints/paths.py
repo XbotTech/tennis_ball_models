@@ -12,12 +12,9 @@ ROOT = Path(
 DATA = ROOT / "data"
 MODELS = ROOT / "models"
 EXPERIMENTS = ROOT / "experiments"
-TENNIS_BALL = Path(
-    os.environ.get(
-        "TENNIS_BALL_ROOT",
-        "/mnt/data_7t/chenpeng/project/tools/Tennis-Ball",
-    )
-).expanduser().resolve()
+BASELINE = Path(os.environ.get(
+    "COURT_BASELINE_ONNX", Path(__file__).resolve().parent / "models/prelabel_8768.onnx"
+)).expanduser()
 TENNIS_BALL_DATA = Path(
     os.environ.get(
         "TENNIS_BALL_DATA_ROOT",

@@ -13,19 +13,28 @@ def agreed_side(earlier, later, radius):
 
 
 def center_metrics(records, radius, center=1):
-    from ball_detect.evaluation.heatmap_metrics import BallMetrics
-    raw, filled = BallMetrics(), BallMetrics()
+    from ball_detect.evaluation.heatmap_metrics import BallMetrics, CandidateMetrics
+    multi = bool(records and "candidates" in records[0])
+    metric = CandidateMetrics if multi else BallMetrics
+    raw, filled = metric(), metric()
     sides = {(r["clip"], r["frame"], r["j"]): (r["pred"], r["conf"])
              for r in records if r["j"] != center}
     for r in records:
         if r["j"] != center:
             continue
         pred = r["pred"]
-        raw.add(pred, pred is not None, r["gt"], r["gt_vis"])
+        if multi:
+            raw.add_candidates(r["candidates"], r["gt"], r["gt_vis"])
+        else:
+            raw.add(pred, pred is not None, r["gt"], r["gt_vis"])
         if pred is None and radius > 0:
             pair = [sides.get((r["clip"], r["frame"], j)) for j in (2, 0)]
             which = agreed_side(*pair, radius)
             if which is not None:
                 pred = pair[which][0]
-        filled.add(pred, pred is not None, r["gt"], r["gt_vis"])
+        if multi:
+            points = r["candidates"] or ((pred,) if pred is not None else ())
+            filled.add_candidates(points, r["gt"], r["gt_vis"])
+        else:
+            filled.add(pred, pred is not None, r["gt"], r["gt_vis"])
     return raw, filled

@@ -66,7 +66,7 @@ def test_real_window_indices_and_pre_tracker_fallback():
         for radius, expected in ((None, "33.00"), (0, "")):
             path = root/"results.csv"
             process_video(Model(),root,root/"out.mp4","cpu",use_track=False,fill_gaps=False,
-                          consensus_radius=radius,pred_csv=path)
+                          protocol="center",consensus_radius=radius,pred_csv=path)
             rows = list(csv.DictReader(path.read_text().splitlines()))
             assert [r["x"] for r in rows] == ["","",expected,"",""]
 

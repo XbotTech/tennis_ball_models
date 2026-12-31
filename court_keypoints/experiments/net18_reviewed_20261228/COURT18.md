@@ -32,7 +32,7 @@ if [ -f SHA256SUMS ]; then sha256sum -c SHA256SUMS; fi
 "$P" predict18.py "$Y/images/val/0029.png" --gpu
 ```
 
-复训可把本目录的 Python 脚本复制到 experiments 下新的实验目录，在新目录依次执行 train18.py trial 426 44 与 export18.py trial/best.pt。audit18.py 读取服务器审核存储，依赖 M、Y 和 B。validate18.py 依赖原线上文件 T 及历史样本 D，分别为 /mnt/data_7t/xiaoshu/code/Tennis-Ball 和其 outputs/court_calibration_v2 子目录。执行前设置 B=/mnt/data_7t/chenpeng/project/tools/Tennis-Ball_data。各项产物均在当前实验目录中生成。
+复训可把本目录的 Python 脚本复制到 experiments 下新的实验目录，在新目录依次执行 train18.py trial 426 44 与 export18.py trial/best.pt。audit18.py 读取服务器审核存储，依赖 M、Y 和 B。validate18.py 使用 M 下的 models/court_best.onnx 和 data/validation_598，后者可用 COURT_VALIDATION_DATA 指定。执行前设置 B=/mnt/data_7t/chenpeng/project/tools/Tennis-Ball_data。各项产物均在当前实验目录中生成。
 
 ## 验证
 

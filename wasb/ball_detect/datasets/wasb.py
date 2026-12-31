@@ -12,6 +12,7 @@ label 列为 ``file name, visibility, x-coordinate, y-coordinate, status``。
 from __future__ import annotations
 
 import csv
+import math
 import random
 from pathlib import Path
 from typing import List, Sequence
@@ -55,6 +56,25 @@ def find_clips(roots: Sequence[str]) -> List[Path]:
     return clips
 
 
+def window_displacements(labels, indices, start):
+    """Max displacement to a real, labelled neighbor within this consecutive window.
+
+    Coordinates already use input pixels. A common horizontal flip preserves length.
+    Repeated context and absent balls contribute no displacement.
+    """
+    out = [-1.] * len(indices)
+    for t, (a, b) in enumerate(zip(indices, indices[1:])):
+        if a != start + t or b != a + 1:
+            continue
+        va, x1, y1 = labels[a]
+        vb, x2, y2 = labels[b]
+        if va >= 1 and vb >= 1:
+            d = math.hypot(x1 - x2, y1 - y2)
+            out[t] = max(out[t], d)
+            out[t + 1] = max(out[t + 1], d)
+    return torch.tensor(out, dtype=torch.float32)
+
+
 class WasbDataset(Dataset):
     def __init__(self, clips: Sequence[Path], seq_len: int = 3, height: int = 288,
                  width: int = 512, sigma: float = 2.5, frame_stride: int = 1,
@@ -64,10 +84,20 @@ class WasbDataset(Dataset):
                  degradation: dict = None, pair_windows: bool = False,
                  skip_unusable: bool = False, target_type: str = "heatmap",
                  target_radius: float | None = None, require_consecutive: bool = False,
-                 fast_input: bool = False, input_context: int = 0):
-        if input_context not in (0, 1) or (input_context and pair_windows):
-            raise ValueError("input_context supports one neighbor per side without pair_windows")
+                 fast_input: bool = False, input_context: int = 0,
+                 supervise_context: bool = False, target_context: int | None = None,
+                 return_displacements: bool = False):
+        if input_context not in (0, 1, 2) or (input_context and pair_windows):
+            raise ValueError("input_context supports up to two neighbors per side without pair_windows")
         self.input_context = input_context
+        self.target_context = input_context if target_context is None else target_context
+        if supervise_context and (not 1 <= self.target_context <= input_context
+                                  or seq_len != 3 or not skip_unusable):
+            raise ValueError("Context supervision requires three valid targets and symmetric neighbors")
+        if return_displacements and not (supervise_context and require_consecutive):
+            raise ValueError("Displacement supervision requires real consecutive targets")
+        self.return_displacements = return_displacements
+        self.supervise_context = supervise_context
         self.fast_input = bool(fast_input)
         self.gapped_windows = 0
         self.halfpixel = bool(halfpixel)
@@ -427,8 +457,21 @@ class WasbDataset(Dataset):
         elif not self.fast_input:
             x = _to_x(frames)
 
+        if getattr(self, "residual_cache", None):
+            from .wasb_residual import attach
+            x = attach(x, clip, idxs, self.residual_cache, flip)
         hms = []
-        for j in range(center + self.start, center + self.start + self.seq_len):
+        start = center + self.start
+        targets = range(start, start + self.seq_len)
+        if self.supervise_context:
+            # S consumes seven inputs but supervises the middle five only.
+            first = self.input_context - self.target_context
+            targets = idxs[first:first + self.seq_len + 2 * self.target_context]
+        for slot, j in enumerate(targets):
+            # Padded edge images are inputs only. A genuine no-ball label stays zero.
+            if self.supervise_context and j != start - self.target_context + slot:
+                hms.append(np.full((self.height, self.width), -1., dtype=np.float32))
+                continue
             vis, cx, cy = clip["labels"][j]
             if vis >= 1:
                 if flip:
@@ -445,6 +488,8 @@ class WasbDataset(Dataset):
             else:
                 hms.append(np.zeros((self.height, self.width), dtype=np.float32))
         y = torch.from_numpy(np.stack(hms, axis=0))  # (seq_len, H, W)
+        if self.return_displacements:
+            return x, (y, window_displacements(clip["labels"], targets, start - self.target_context))
         if self.pair_windows:
             return x_cur, x_prev, y
         return x, y

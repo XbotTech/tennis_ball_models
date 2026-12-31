@@ -8,7 +8,7 @@
 - 几何：**letterbox**（等比缩放 + 居中灰边；与训练数据管线一致。
   court_sense/ai_coach_infer 用 resize_exact，16:9 下等价，非 16:9 时刻意保留差异）
 - 颜色/归一化：BGR→RGB、/255、ImageNet mean/std
-- 协议：3-in-1-out ``center``（取中间帧）
+- 默认按模型帧数非重叠推理，center 和 all 用于历史对照
 - 解码：``concomp`` 多候选（阈值 0.5）
 - 跟踪：**默认开启** ``OnlineTracker``（max_disp=300 距离过滤 + 选最高分）
 - 补帧：**默认开启** ``fill_gaps``（<=5 帧的连续丢帧线性插值，仅影响轨迹连续性/可视化）
@@ -55,7 +55,7 @@ TRAIL_LEN = 30
 
 
 def load_model(path: str, device):
-    """加载 HRNet(3,3)：推理优先 EMA（model_ema），其次非 EMA（model），再次官方（model_state_dict）。"""
+    """加载三帧、五帧或七帧 HRNet：推理优先 EMA（model_ema），其次非 EMA（model），再次官方（model_state_dict）。"""
     d = torch.load(path, map_location="cpu", weights_only=False)
     if "model_ema" in d and isinstance(d["model_ema"], dict):
         sd = {k.replace("hrnet.", ""): v for k, v in d["model_ema"].items()}
@@ -64,9 +64,9 @@ def load_model(path: str, device):
     else:
         sd = d.get("model_state_dict", d)
     from ball_detect.models.wasb_checkpoint import from_state
-    m = from_state(sd, frames_out=3).to(device).eval()
-    if m._frames_in not in (3, 5):
-        raise ValueError("Video mode supports 3 or 5 input frames")
+    m = from_state(sd).to(device).eval()
+    if (m._frames_in, m._frames_out) not in ((3, 3), (5, 3), (5, 5), (7, 5), (7, 7)):
+        raise ValueError("Video mode supports 3, 5 or 7 input frames")
     m.geometry = d.get("geometry") or {}
     m.decode_threshold = float(d.get("inference", {}).get("threshold", .5))
     m.consensus_radius = float(d.get("inference", {}).get("consensus_radius", 0.))
@@ -124,7 +124,7 @@ def preprocess(frames, device, normalize: str, lb: LetterboxTransform | None = N
 
 def process_video(model, video_path, out_path, device, normalize="imagenet",
                   threshold=0.5, use_track=True, max_disp=300.0, max_frames=0,
-                  protocol="center", aggregate="best", decode_mode="concomp",
+                  protocol="nonoverlap", aggregate="best", decode_mode="concomp",
                   dark_blur_kernel=11, fill_gaps=True, fill_gap_max=5,
                   pred_gate=False, motion_prior=False,
                   direction_gate=False, select_mode="default",
@@ -173,7 +173,7 @@ def process_video(model, video_path, out_path, device, normalize="imagenet",
     if max_frames > 0:
         n = min(n, max_frames)
         frames = frames[:n]
-    if n < 3:
+    if not n or (protocol != "nonoverlap" and n < 3):
         return 0
 
     if consensus_radius is None:
@@ -184,26 +184,48 @@ def process_video(model, video_path, out_path, device, normalize="imagenet",
     def window(t):
         radius = getattr(model, "_frames_in", 3) // 2
         indices = [min(n - 1, max(0, i)) for i in range(t - radius, t + radius + 1)]
-        if radius == 2 and frame_ids is not None:
-            for a, b in ((0, 1), (-1, -2)):
-                if abs(frame_ids[indices[a]] - frame_ids[indices[b]]) != 1:
-                    indices[a] = indices[b]
+        if radius >= 2 and frame_ids is not None:
+            # Extend the common three-frame window one neighbor at a time.
+            for direction in (-1, 1):
+                edge = indices[radius + direction]
+                for distance in range(2, radius + 1):
+                    pos = radius + direction * distance
+                    if frame_ids[indices[pos]] - frame_ids[edge] != direction:
+                        indices[pos] = edge
+                    edge = indices[pos]
         return [frames[i] for i in indices]
 
+    nout = getattr(model, "_frames_out", 3)
+    mid = nout // 2
     # 第一遍：推理，累积每帧候选
     det_results = {}
     with torch.no_grad():
-        if protocol == "all" and aggregate == "average":
-            # 3-in-3-out + 热图级加权平均（TrackNet 式：中心加权高斯，同帧多热图平均后再解码）
+        if protocol == "nonoverlap":
+            from ball_detect.engine.temporal_windows import windows
+            if aggregate != "best":
+                raise ValueError("Heatmap averaging requires --protocol all")
+            for ids, real in windows(range(n), getattr(model, "_frames_in", 3), nout, frame_ids):
+                x, _ = preprocess([frames[t] for t in ids], device, normalize, lb=lb)
+                out = model(x)
+                if isinstance(out, dict):
+                    out = out[0]
+                if out.shape[:2] != (1, nout):
+                    raise ValueError(f"Unexpected WASB output {out.shape}")
+                hms = torch.sigmoid(out[0, :len(real)]).cpu().numpy()
+                for t, hm in zip(real, hms):
+                    det_results[t] = _to_raw(decode_dets(
+                        hm, decode_mode, threshold, blur_kernel_size=dark_blur_kernel))
+        elif protocol == "all" and aggregate == "average":
+            # All outputs + 热图级加权平均（TrackNet 式：中心加权高斯，同帧多热图平均后再解码）
             heatmaps_by_frame = {}
-            for i in range(n - 2):
-                x, _ = preprocess(window(i + 1), device, normalize, lb=lb)
+            for i in range(n - nout + 1):
+                x, _ = preprocess(window(i + mid), device, normalize, lb=lb)
                 out = model(x)
                 if isinstance(out, dict):
                     out = out[0]
                 hms = torch.sigmoid(out)[0].cpu().numpy()  # [3, H, W]
-                for j in range(3):
-                    w = float(np.exp(-((j - 1.0) ** 2) / 2.0))  # center=1, sigma=1
+                for j in range(nout):
+                    w = float(np.exp(-((j - mid) ** 2) / 2.0))  # center=1, sigma=1
                     heatmaps_by_frame.setdefault(i + j, []).append((hms[j], w))
             for t, items in heatmaps_by_frame.items():
                 merged = np.average([hm for hm, _ in items], axis=0,
@@ -212,20 +234,20 @@ def process_video(model, video_path, out_path, device, normalize="imagenet",
                                    blur_kernel_size=dark_blur_kernel)
                 det_results[t] = _to_raw(dets)
         elif protocol == "all":
-            # 3-in-3-out + det 级（官方 WASB：解码每个热图 → 累积 dets → tracker 选最优）
-            for i in range(n - 2):
-                x, _ = preprocess(window(i + 1), device, normalize, lb=lb)
+            # All outputs + det 级（官方 WASB：解码每个热图 → 累积 dets → tracker 选最优）
+            for i in range(n - nout + 1):
+                x, _ = preprocess(window(i + mid), device, normalize, lb=lb)
                 out = model(x)
                 if isinstance(out, dict):
                     out = out[0]
                 hms = torch.sigmoid(out)[0].cpu().numpy()  # [3, H, W]
-                for j in range(3):
+                for j in range(nout):
                     dets = decode_dets(hms[j], decode_mode, threshold,
                                        blur_kernel_size=dark_blur_kernel)
                     det_results.setdefault(i + j, []).extend(_to_raw(dets))
         else:
-            # 3-in-1-out：逐帧 [t-1,t,t+1]（边界 clamp），只取中间帧 j=1（视频推理默认）
-            # j=2 from the preceding window and j=0 from the following one both predict t.
+            # Center：逐帧 [t-1,t,t+1]（边界 clamp），只取中间帧（历史对照）
+            # mid+1 from the preceding window and mid-1 from the following one both predict t.
             earlier_by_frame = {}
             added = 0
             for t in range(n):
@@ -233,22 +255,22 @@ def process_video(model, video_path, out_path, device, normalize="imagenet",
                 out = model(x)
                 if isinstance(out, dict):
                     out = out[0]
-                hm = torch.sigmoid(out[0, 1]).cpu().numpy()
+                hm = torch.sigmoid(out[0, mid]).cpu().numpy()
                 dets = decode_dets(hm, decode_mode, threshold,
                                    blur_kernel_size=dark_blur_kernel)
                 det_results[t] = _to_raw(dets)
                 if consensus_radius:
                     # Never use clamped edge windows as independent evidence.
                     if 1 <= t <= n - 2:
-                        # At window center t, j=0 points to t-1. Its match is j=2 at center t-2.
+                        # At window center t, mid-1 points to t-1. Its match is mid+1 at center t-2.
                         previous = earlier_by_frame.pop(t - 1, None)
-                        earlier_by_frame[t + 1] = out[0, 2].clone()
+                        earlier_by_frame[t + 1] = out[0, mid + 1].clone()
                         if (t >= 3 and not det_results[t - 1] and previous is not None
                                 and (frame_ids is None or frame_ids[t-3:t+2] == list(range(frame_ids[t]-3, frame_ids[t]+2)))):
                             def side(h):
                                 candidates = decode_dets(h, "concomp", threshold)
                                 return (candidates[0]["xy"], float(h.max()), candidates[0]) if candidates else None
-                            earlier, later = torch.sigmoid(torch.stack([previous, out[0, 0]])).cpu().numpy()
+                            earlier, later = torch.sigmoid(torch.stack([previous, out[0, mid - 1]])).cpu().numpy()
                             a, b = side(earlier), side(later)
                             which = agreed_side(a, b, consensus_radius)
                             if which is not None:
@@ -497,6 +519,10 @@ def process_video_overlay(model, video_path, out_path, device, normalize="imagen
         out = model(x)
         if isinstance(out, dict):
             out = out[0]
+        # Compare only positions shared with the 3-output model.
+        if out.shape[1] in (5, 7):
+            mid = out.shape[1] // 2
+            out = out[:, mid-1:mid+2]
         return torch.sigmoid(out)[0].cpu().numpy()  # [3, H, W]
 
     det_center: dict[int, list] = {}
@@ -635,8 +661,8 @@ def main():
                     help="关闭静止候选抑制（默认开启）。网前场地上不动的球在"
                          "候选池里有活球时会被丢弃；只有静止候选时仍会正常跟踪")
     ap.add_argument("--max-disp", type=float, default=300.0)
-    ap.add_argument("--protocol", default="center", choices=["center", "all"],
-                    help="推理协议：center=3-in-1-out（中间帧，默认），all=3-in-3-out（对齐官方 eval）")
+    ap.add_argument("--protocol", default="nonoverlap", choices=["nonoverlap", "center", "all"],
+                    help="默认 nonoverlap 每帧输出一次。center 和 all 为历史滑窗协议")
     ap.add_argument("--overlay-center-all", action="store_true",
                     help="叠加输出：同一视频上画 center（绿）和 all_best_motion（红），只出一个视频")
     ap.add_argument("--rectify", action="store_true",
@@ -719,7 +745,7 @@ def main():
           f"fill_gaps={use_fill} pred_gate={args.pred_gate} "
           f"motion_prior={args.motion_prior} direction_gate={args.direction_gate} "
           f"static_suppress={not args.no_static_suppress} "
-          f"decode={args.decode} device={device}")
+          f"decode={args.decode} device={device} protocol={args.protocol}")
     if args.overlay_center_all:
         n = process_video_overlay(
             model, source, out_path, device, normalize=args.normalize,

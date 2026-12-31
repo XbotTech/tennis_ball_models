@@ -1,0 +1,118 @@
+model:
+  type: wasb_hrnet
+  frames_in: 7
+  frames_out: 7
+  height: 360
+  width: 640
+  letterbox_halfpixel: true
+  input_mode: rgb
+  normalize:
+    mean:
+    - 0.485
+    - 0.456
+    - 0.406
+    std:
+    - 0.229
+    - 0.224
+    - 0.225
+  residual_input: true
+  init_from: inputs/wasb_640_refine_wbce/best_center_r4.pt
+  init_from_key: model_ema
+  metric_frames: 3
+data:
+  require_consecutive: true
+  trainset:
+  - data/tennis_640x360_refine/train/gridtracknet
+  - data/tennis_640x360_refine/train/racketvision
+  - data/tennis_640x360_refine/train/tracknetv1
+  - data/tennis_640x360_refine/train/train_tennis_v1
+  - data/tennis_640x360_refine/train/train_tennis_sv/261022
+  - data/tennis_640x360_refine/train/261127/261127_049
+  - data/tennis_640x360_refine/train/261127/261127_050
+  - data/tennis_640x360_refine/train/261127/261127_052
+  - data/tennis_640x360_refine/train/261127/261127_053
+  - data/tennis_640x360_refine/train/261127/261127_054
+  - inputs/fullmatch_audit_1227/reviewed5/IMG_0010
+  - inputs/fullmatch_audit_1227/reviewed5/IMG_0012
+  - inputs/fullmatch_audit_1227/reviewed5/IMG_0014
+  - inputs/fullmatch_audit_1227/reviewed5/2025-07-12_190242
+  - inputs/fullmatch_audit_1227/reviewed5/2023-11-11_144727
+  valset:
+  - data/tennis_640x360_refine/val/tracknetv1/game8
+  - data/tennis_640x360_refine/val/tracknetv1/game9
+  - data/tennis_640x360_refine/val/tracknetv1/game10
+  prf:
+    root: data/tennis_640x360_refine/val/tracknetv1
+    games:
+    - 8
+    - 9
+    - 10
+    dark_blur_kernel: 15
+    decode: concomp
+    threshold: 0.5
+    protocol: all
+    consensus_radius: 4.0
+    extra:
+    - name: event_test
+      roots:
+      - data/tennis_640x360_refine/val/261127
+    - name: gameset
+      roots:
+      - data/tennis_640x360_refine/val/gameset
+  target_type: binary
+  target_radius: 2.5
+augmentation:
+  color_jitter:
+    p: 0.5
+    brightness: 0.1
+    contrast: 0.1
+    saturation: 0.1
+    hue: 0.1
+  horizontal_flip:
+    p: 0.5
+train:
+  epochs: 12
+  batch: 8
+  optimizer: adamw
+  lr: 0.0001
+  weight_decay: 0.0001
+  lr_scheduler: cosine
+  amp: true
+  grad_clip: 1.0
+  eval_batch: 8
+  eval_fast_dark: true
+  fly_thresh_vis: 10.0
+  fly_thresh_neg: 20.0
+  fly_max_gap: 10
+  selection_metric: center_r4
+  center_min_precision: 0.98
+  center_max_neg_fp_rate: 0.1
+  workers: 4
+  fast_input: true
+  seed: 0
+  device: auto
+  channels_last: true
+  log_interval: 100
+  val_every: 1
+  val_loss_every: 5
+  parallel_eval: true
+  eval_counts:
+    windows: 20570
+    outputs: 59700
+    centers: 19900
+    negative: 640
+  ema_decay: 0.999
+  ema_tau: 2000
+  log_color: false
+  early_stop_patience: 4
+  early_stop_min_delta: 0.0005
+  early_stop_min_epochs: 6
+loss:
+  name: wbce
+  weight: 1.0
+  positive_weight: 1.25
+  recall:
+    enabled: false
+output:
+  project: runs/tennis
+  name: wasb_640_fullmatch_ftA_R_7in7out

@@ -166,6 +166,31 @@ class HighResolutionModule(nn.Module):
 blocks_dict = {'BASIC': BasicBlock, 'BOTTLENECK': Bottleneck}
 
 
+class TemporalDifferenceStem(nn.Module):
+    """Fuse the four ordered, signed differences of five shared frame features."""
+
+    def __init__(self, channels, stride):
+        super().__init__()
+        self.encode = nn.Sequential(
+            nn.Conv2d(3, 8, 3, stride=stride, padding=1, bias=False),
+            nn.BatchNorm2d(8, momentum=BN_MOMENTUM),
+            nn.ReLU(inplace=True))
+        self.mix = nn.Sequential(
+            nn.Conv2d(32, 16, 3, padding=1, bias=False),
+            nn.BatchNorm2d(16, momentum=BN_MOMENTUM),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, channels, 1, bias=False))
+        # Adding this path initially preserves all five baseline heatmaps.
+        nn.init.zeros_(self.mix[-1].weight)
+
+    def forward(self, rgb):
+        b, _, h, w = rgb.shape
+        features = self.encode(rgb.reshape(b * 5, 3, h, w))
+        features = features.reshape(b, 5, 8, features.shape[-2], features.shape[-1])
+        deltas = features[:, 1:] - features[:, :-1]
+        return self.mix(deltas.flatten(1, 2))
+
+
 class HRNet(nn.Module):
     """HRNet，配置与 WASB tennis 一致，模块名与官方 hrnet.py 一致。"""
 
@@ -179,7 +204,8 @@ class HRNet(nn.Module):
                  residual_input: bool = False,
                  norm_mean=(0.485, 0.456, 0.406),
                  norm_std=(0.229, 0.224, 0.225),
-                 extra_in_channels: int = 0, split_residual: bool = False):
+                 extra_in_channels: int = 0, split_residual: bool = False,
+                 feature_branch: str = "", auxiliary_heatmap: bool = False, motion_attention: str = ""):
         super().__init__()
         self._frames_in = frames_in
         self._frames_out = frames_out
@@ -203,6 +229,12 @@ class HRNet(nn.Module):
 
         # Store adjacent differences in temporal order, or take the legacy mean.
         residual_channels = 2 if self._split_residual else int(self._residual_input)
+        if feature_branch not in ("", "fusion", "shallow", "temporal", "temporal_multi"):
+            raise ValueError(f"Unknown feature branch {feature_branch}")
+        if feature_branch == "fusion":
+            if not residual_input or split_residual or extra_in_channels:
+                raise ValueError("fusion expects RGB and a single motion channel")
+            residual_channels = 0  # motion has its own stem
         in_ch = 3 * frames_in + residual_channels + self._extra_in_channels
         self.conv1 = nn.Conv2d(in_ch, stem_inplanes, kernel_size=3, stride=stem_strides[0], padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(stem_inplanes, momentum=BN_MOMENTUM)
@@ -240,6 +272,43 @@ class HRNet(nn.Module):
         self.num_deconvs = num_deconvs
         self.deconv_layers = self._make_deconv_layers(num_deconvs, pre_channels[0])
         self.final_layers = self._make_final_layers(frames_out, out_scales, pre_channels, final_conv_kernel)
+
+        # Construct after the standard model to preserve its RNG initialization.
+        self.motion_stem = self.shallow_skip = self.aux_head = None
+        self.temporal_stem = None
+        self.temporal_down = None
+        if feature_branch in ("temporal", "temporal_multi"):
+            if (frames_in, frames_out) != (5, 5) or not residual_input or extra_in_channels:
+                raise ValueError("temporal expects five RGB frames, residual input and five maps")
+            self.temporal_stem = TemporalDifferenceStem(stem_inplanes, stem_strides[0])
+            if feature_branch == "temporal_multi":
+                # Reuse the aligned temporal residual. Preserve U at initialization.
+                self.temporal_down = nn.ModuleList([
+                    nn.Conv2d(stem_inplanes, self.branch_channels[i], 3, stride=2**i,
+                              padding=1, bias=False) for i in (1, 2)])
+                for layer in self.temporal_down:
+                    nn.init.zeros_(layer.weight)
+        if feature_branch == "fusion":
+            self.motion_stem = nn.Sequential(
+                nn.Conv2d(1, 8, 3, stride=stem_strides[0], padding=1, bias=False),
+                nn.BatchNorm2d(8), nn.ReLU(inplace=True),
+                nn.Conv2d(8, stem_inplanes, 1, bias=False))
+            nn.init.zeros_(self.motion_stem[-1].weight)
+        if feature_branch == "shallow":
+            if stem_strides[1] != 1:
+                raise ValueError("Shallow skip requires equal stem and output resolutions")
+            self.shallow_skip = nn.Conv2d(stem_inplanes, pre_channels[0], 1, bias=False)
+            nn.init.zeros_(self.shallow_skip.weight)
+        if auxiliary_heatmap:
+            self.aux_head = nn.Conv2d(pre_channels[1], frames_out, 1)
+            nn.init.constant_(self.aux_head.bias, -3.0)
+
+        self.motion_attention = None
+        if motion_attention:
+            from ball_detect.models.motion_attention import MotionAttention
+            if motion_attention not in ('low','raw') or feature_branch!='temporal' or not residual_input:
+                raise ValueError("Motion attention requires the five-frame U backbone")
+            self.motion_attention = MotionAttention(motion_attention=='raw')
 
     def _make_layer(self, block, inplanes, planes, blocks, stride=1):
         downsample = None
@@ -297,7 +366,7 @@ class HRNet(nn.Module):
             for scale in out_scales
         ])
 
-    def _prepare_input(self, x):
+    def _prepare_input(self, x, return_diffs=False):
         """可选的内部残差通道（仅 frames_in>1 的窗口模型使用）。"""
         if self._residual_input:
             frames = x.chunk(self._frames_in, dim=1)
@@ -320,18 +389,43 @@ class HRNet(nn.Module):
             res_map = (torch.cat(diffs, dim=1) if self._split_residual
                        else torch.stack(diffs, dim=0).mean(dim=0))
             x = torch.cat([x, res_map], dim=1)                # [B,10,H,W]
+        if return_diffs:
+            return x, torch.cat(diffs,dim=1)
         return x
 
-    def extract_features(self, x):
+    def extract_features(self, x, with_motion=False):
         """只跑到 stage4，返回多分辨率特征 ``y_list``（scale 0 分辨率最高）。
 
         把「特征提取」和「输出头」拆开，方便递推模型在 head 之前注入时序模块；
         ``forward`` / ``forward_with_features`` 的数值行为完全不变。
         """
-        x = self._prepare_input(x)
-        x = self.conv1(x)
+        gate = None
+        if self.motion_attention is not None:
+            raw = self.motion_attention.high_resolution
+            if x.shape[1] != (19 if raw else 15):
+                raise ValueError("Motion attention input does not match the checkpoint")
+            rgb = x[:,:15]
+            delta = self.temporal_stem(rgb)
+            if raw:
+                pairs = x[:,15:]
+                x = self._prepare_input(rgb)
+            else:
+                x,pairs = self._prepare_input(rgb,return_diffs=True)
+            gate,motion = self.motion_attention(pairs)
+        else:
+            delta = self.temporal_stem(x) if self.temporal_stem is not None else None
+            x = self._prepare_input(x)
+        if self.motion_stem is not None:
+            x = self.conv1(x[:, :-1]) + self.motion_stem(x[:, -1:])
+        else:
+            x = self.conv1(x)
+        if delta is not None:
+            x = x + delta
         x = self.bn1(x)
         x = self.relu(x)
+        if gate is not None:
+            x = x * gate
+        skip = self.shallow_skip(x) if self.shallow_skip is not None else None
         x = self.conv2(x)
         x = self.bn2(x)
         x = self.relu(x)
@@ -341,6 +435,8 @@ class HRNet(nn.Module):
         x_list = [self.transition1[i](x) if self.transition1[i] is not None else x
                   for i in range(self._num_branches[0])]
         y_list = self.stage2(x_list)
+        if self.temporal_down is not None:
+            y_list[1] = y_list[1] + self.temporal_down[0](delta)
 
         # transition2: 2 → 3 分支
         x_list = []
@@ -350,6 +446,8 @@ class HRNet(nn.Module):
             else:
                 x_list.append(y_list[i])
         y_list = self.stage3(x_list)
+        if self.temporal_down is not None:
+            y_list[2] = y_list[2] + self.temporal_down[1](delta)
 
         # transition3: 3 → 4 分支
         x_list = []
@@ -359,6 +457,10 @@ class HRNet(nn.Module):
             else:
                 x_list.append(y_list[i])
         y_list = self.stage4(x_list)
+        if skip is not None:
+            y_list[0] = y_list[0] + skip
+        if with_motion:
+            return y_list,motion
         return y_list
 
     def forward_head(self, y_list):
@@ -376,7 +478,12 @@ class HRNet(nn.Module):
         y_list = self.extract_features(x)
         return self.forward_head(y_list), y_list
 
-    def forward(self, x):
+    def forward(self, x, with_motion=False):
+        if with_motion:
+            if self.motion_attention is None:
+                raise ValueError("No motion branch")
+            y_list, motion = self.extract_features(x,with_motion=True)
+            return self.forward_head(y_list),motion
         y_out, _ = self._forward_backbone(x)
         return y_out
 

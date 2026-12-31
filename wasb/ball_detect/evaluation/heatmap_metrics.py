@@ -156,6 +156,46 @@ class BallMetrics:
         }
 
 
+@dataclass
+class CandidateMetrics(BallMetrics):
+    """One labeled ball per frame. Match every component, credit each GT at most once."""
+
+    top1: BallMetrics = field(init=False)
+    candidates: int = 0
+    multi_frames: int = 0
+
+    def __post_init__(self):
+        self.top1 = BallMetrics(tolerance=self.tolerance)
+
+    def add_candidates(self, points, gt, visible):
+        if bool(visible) != (gt is not None):
+            raise ValueError("Inconsistent GT visibility")
+        if not all(len(p) == 2 and all(map(math.isfinite, p)) for p in points):
+            raise ValueError("Invalid candidate coordinates")
+        first = points[0] if points else None
+        # The nearest point is for scoring only. Never pass it to an inference consumer.
+        nearest = min(points, key=lambda p: _distance(p, gt)) if visible and points else first
+        super().add(nearest, bool(points), gt, visible)
+        self.top1.add(first, bool(points), gt, visible)
+        self.candidates += len(points)
+        self.multi_frames += int(len(points) > 1)
+
+    @property
+    def recall(self):
+        return self.localized_recall(self.tolerance)
+
+    def summary(self):
+        result = super().summary()
+        result.update(matching="all_candidates", candidate_count=self.candidates,
+                      multi_frames=self.multi_frames, unmatched_candidates=self.candidates - self.tp,
+                      fly_source="top1", top1_tp=self.top1.tp, top1_r4=self.top1.localized_recall(4),
+                      top1_r2=self.top1.localized_recall(2))
+        for r in (2, 4):
+            hits = sum(d <= r*r for d in self.sq_errors)
+            result[f"candidate_p{r}"] = hits / max(1, self.candidates)
+        return result
+
+
 def merge_metrics(metrics: list) -> BallMetrics:
     """把多个 :class:`BallMetrics` 合并成一个 —— 等价于「所有帧混在一起重新算」。
 
@@ -168,7 +208,15 @@ def merge_metrics(metrics: list) -> BallMetrics:
     """
     if not metrics:
         return BallMetrics()
-    out = BallMetrics(tolerance=metrics[0].tolerance)
+    multi = isinstance(metrics[0], CandidateMetrics)
+    if any(isinstance(m, CandidateMetrics) != multi or m.tolerance != metrics[0].tolerance
+           for m in metrics):
+        raise ValueError("Cannot merge different matching protocols or tolerances")
+    out = (CandidateMetrics if multi else BallMetrics)(tolerance=metrics[0].tolerance)
+    if multi:
+        out.top1 = merge_metrics([m.top1 for m in metrics])
+        out.candidates = sum(m.candidates for m in metrics)
+        out.multi_frames = sum(m.multi_frames for m in metrics)
     for m in metrics:
         out.tp += m.tp
         out.tn += m.tn
@@ -184,4 +232,4 @@ def merge_metrics(metrics: list) -> BallMetrics:
     return out
 
 
-__all__ = ["BallMetrics", "merge_metrics"]
+__all__ = ["BallMetrics", "CandidateMetrics", "merge_metrics"]

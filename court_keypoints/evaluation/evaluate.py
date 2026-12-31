@@ -5,7 +5,7 @@ import json,sys,os,cv2,numpy as np
 import onnxruntime as ort
 HERE=Path(__file__).resolve().parent
 sys.path[:0]=[str(HERE),str(HERE.parent),str(HERE.parent/'inference')]
-from paths import MODELS,TENNIS_BALL
+from paths import MODELS, BASELINE
 import court_pose_768x448_infer as det
 from court_geometry import COURT_POINTS,transform_points,_fit_homography
 cv2.setNumThreads(1)
@@ -66,7 +66,7 @@ def report(name,ps):
  for k,m in s.items():print(name,k,m['gt'],m['pred'],m['missing'],m['gross'],*[round(m['at'+str(t)]['f1']*100,2)for t in (3,6,10)],m['ls10'],m['robust10'],flush=True)
 if __name__=='__main__':
  for n in sys.argv[1:]:
-  path=TENNIS_BALL/'models/court_pose_768x448.onnx' if n=='old' else (MODELS/'court_best.onnx' if n=='court_best' else Path(n+'.onnx'))
+  path=BASELINE if n=='old' else (MODELS/'court_best.onnx' if n=='court_best' else Path(n+'.onnx'))
   raw=predict(path);np.save(n+'.npy',raw)
   report(n,[unpack(a,y)for a,y in zip(val,raw)])
 

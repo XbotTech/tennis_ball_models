@@ -26,7 +26,7 @@ PATH 后可追加 ``@rgb`` / ``@imagenet`` 覆盖该模型的输入归一化（�
     --model tracknet4_ft:runs/tracknetv4_512_finetune/best_f1.pt@rgb \
     --model wasb_ft:runs/tennis/wasb_512_v5_musgd_ema/best_f1.pt@imagenet
 
-``--protocol``：``center`` 只评中间帧（3-in-1-out）；``all`` 评全部 3 个输出帧（3-in-3-out）。
+WASB 默认 nonoverlap，按有效帧分组，尾窗只计真实帧。历史 ``--protocol`` 选项中，``center`` 只评中间帧（3-in-1-out）；``all`` 评全部 3 个输出帧（3-in-3-out）。
 ``--decode``：``softargmax`` / ``concomp``（连通域）/ ``track``（online 跟踪）。
 """
 
@@ -44,7 +44,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from ball_detect.datasets.tracknet import TrackNetDataset
-from ball_detect.evaluation.heatmap_metrics import BallMetrics
+from ball_detect.evaluation.heatmap_metrics import BallMetrics, CandidateMetrics
 from ball_detect.models.backbones.hrnet import HRNet
 from ball_detect.models.postprocessors.decode import (POINT_MODES,
                                                      decode_concomp,
@@ -125,7 +125,7 @@ def load_model(model_type: str, path: str, device, weights: str = "ema",
     if model_type in ("wasb", "wasb_ft"):
         from ball_detect.models.wasb_checkpoint import from_state
         mean, std = _NORM_MEAN_STD[norm]
-        model = from_state(sd, frames_out=3, norm_mean=mean, norm_std=std)
+        model = from_state(sd, norm_mean=mean, norm_std=std)
     else:
         model = build_model(model_type, norm=norm)
         model.load_state_dict(sd)
@@ -217,6 +217,16 @@ class RknnHeatmapModel(torch.nn.Module):
         return torch.from_numpy(np.concatenate(outs, axis=0))
 
 
+def metric_outputs(maps, n_out):
+    """Map time-ordered predictions to M's common window without changing frame IDs."""
+    if maps.shape[1] == n_out:
+        return maps
+    if maps.shape[1] in (5, 7) and n_out == 3:
+        center = maps.shape[1] // 2
+        return maps[:, center - 1:center + 2]
+    raise ValueError(f"Cannot compare {maps.shape[1]} outputs with {n_out} labels")
+
+
 def run_model(model, x, device, amp: bool = True, already_sigmoid: bool = False):
     """前向得到 logits -> sigmoid -> numpy [B, 3, H, W]。
 
@@ -284,6 +294,9 @@ class EvalDataset(Dataset):
                 mean = _IMAGENET_MEAN[:3].repeat(n_ch // 3, 1, 1)
                 std = _IMAGENET_STD[:3].repeat(n_ch // 3, 1, 1)
             x = (x - mean) / std
+        if getattr(self.base, "residual_cache", None):
+            from ball_detect.datasets.wasb_residual import attach_eval
+            x = attach_eval(x, self.base, clip, center)
         # seq_len counts output frames only, excluding extra context.
         n_out = int(getattr(self.base, "seq_len", 3))
         start = int(getattr(self.base, "start", -(n_out // 2)))
@@ -434,8 +447,9 @@ def evaluate(model, dataset, device, mode: str = "softargmax", protocol: str = "
              already_sigmoid: bool = False,
              records_out: list | None = None,
              skip_unusable: bool = False, log_every: int = 0,
-             batch_indices=None, seen_indices=None) -> BallMetrics:
-    m = BallMetrics(tolerance=4.0)
+             batch_indices=None, seen_indices=None, match_candidates: bool = True) -> BallMetrics:
+    multi = mode == "concomp" and match_candidates
+    m = (CandidateMetrics if multi else BallMetrics)(tolerance=4.0)
     tracker = (OnlineTracker(static_suppress=static_suppress)
                if mode == "track" else None)
     # 评估哪些输出帧：3 帧模型 (0,1,2)，12 帧模型 (0..11)；center 取中间通道
@@ -471,7 +485,7 @@ def evaluate(model, dataset, device, mode: str = "softargmax", protocol: str = "
     # GPU 前向重叠；track 解码有跨帧状态，必须按顺序单线程。
     # 需要逐帧记录（traj_fly）时不走线程池：CPU 顺序解码较慢，但 GPU DARK 是默认路径。
     pool = ThreadPoolExecutor(max_workers=8) if (
-        tracker is None and not use_fast and not use_index and not skip_unusable) else None
+        tracker is None and not multi and not use_fast and not use_index and not skip_unusable) else None
     pending = []
     try:
         for step, batch in enumerate(loader, 1):
@@ -487,6 +501,7 @@ def evaluate(model, dataset, device, mode: str = "softargmax", protocol: str = "
             if use_fast:
                 hm = run_model_tensor(model, x, device,
                                       already_sigmoid=already_sigmoid)  # [B, 3, H, W]
+                hm = metric_outputs(hm, n_out)
                 b_, t_, h_, w_ = hm.shape
                 xy, valid = decode_dark_batch(
                     hm.reshape(b_ * t_, h_, w_), threshold, blur_kernel_size)
@@ -513,6 +528,7 @@ def evaluate(model, dataset, device, mode: str = "softargmax", protocol: str = "
                 continue
             hms = run_model(model, x, device,
                             already_sigmoid=already_sigmoid)  # [B, 3, H, W]
+            hms = metric_outputs(hms, n_out)
             if pool is None:
                 for b in range(x.shape[0]):
                     if tracker is not None and clip_idx[b].item() != prev_clip:
@@ -523,22 +539,28 @@ def evaluate(model, dataset, device, mode: str = "softargmax", protocol: str = "
                     for j in frames_js:
                         if skip_unusable and not bool(usable3[b, j]):
                             continue
-                        if batch_indices is not None:
+                        if multi or batch_indices is not None:
                             dets = decode_concomp(hms[b, j], threshold, score_mode=score_mode,
                                                   compact=True)
-                            pred = tuple(dets[0]["xy"]) if dets else None
+                            points = tuple(tuple(det["xy"]) for det in dets)
+                            pred = points[0] if points else None
                         else:
                             pred = _decode(hms[b, j], mode, tracker, threshold,
                                            blur_kernel_size=blur_kernel_size,
                                            score_mode=score_mode)
                         gt_vis = vis3[b, j].item() >= 1
                         gt_center = (cx3[b, j].item(), cy3[b, j].item()) if gt_vis else None
-                        m.add(pred, pred is not None, gt_center, gt_vis)
+                        if multi:
+                            m.add_candidates(points, gt_center, gt_vis)
+                        else:
+                            m.add(pred, pred is not None, gt_center, gt_vis)
                         if use_index:
                             records.append({
                                 "clip": ci, "frame": center + frame_start + j, "j": j,
                                 "pred": pred, "conf": float(hms[b, j].max()),
                                 "gt_vis": bool(gt_vis), "gt": gt_center})
+                            if multi:
+                                records[-1]["candidates"] = points
             else:
                 # 先收上一批的结果（此时本批的 GPU 前向已经跑完，上一批的
                 # CPU 解码也已与之并行完成），再提交本批的解码任务。
@@ -595,16 +617,18 @@ def main():
                     help="QAT 建议 2；3 会做算子融合，官方提示可能造成漂移")
     ap.add_argument("--model", action="append", default=None,
                     help=f"TYPE:PATH，可重复；TYPE ∈ {MODEL_TYPES}")
-    ap.add_argument("--protocol", default="all", choices=["center", "all"])
-    ap.add_argument("--decode", default="dark",
+    ap.add_argument("--protocol", default=None, choices=["nonoverlap", "center", "all"])
+    ap.add_argument("--decode", default=None,
                     choices=["softargmax", "concomp", "track", "dark", "argmax"],
-                    help="dark=DARK 分布感知解码（默认，mmpose 口径；实测 P/F1/MDE 均优于"
+                    help="WASB 权重默认用 concomp 全候选匹配。其他后端默认 dark。dark 为分布感知解码（实测 P/F1/MDE 均优于"
                          "softargmax）；softargmax=仓库早先行为（argmax+±5 邻域线性期望）"
                          "—— 要与 2026-10 之前的历史指标对比时才用；"
                          "argmax=整数基线；concomp/track=连通域")
     ap.add_argument("--dark-blur-kernel", type=int, default=11,
                     help="DARK 热图调制的高斯核（奇数）。应与训练 sigma 匹配，"
                          "mmpose 注释：sigma=3 用 17、sigma=2 用 11；本仓 sigma=2.5")
+    ap.add_argument("--top1-only", action="store_true",
+                    help="复现历史 concomp 评估，仅匹配排名第一的候选。默认匹配全部超过阈值的连通域")
     ap.add_argument("--score-mode", default="support",
                     choices=["support", "mass", "peak"],
                     help="concomp/track 的候选排序口径：support=peak*sqrt(封顶面积)"
@@ -657,6 +681,15 @@ def main():
     if n_backends == 0 and not specs:
         raise SystemExit("必须给 --model TYPE:PATH、--onnx PATH 或 --rknn PATH")
 
+    wasb_only = all(kind in ("wasb", "wasb_ft") for kind, _, _ in specs)
+    if args.protocol is None:
+        args.protocol = "nonoverlap" if wasb_only else "all"
+    if args.protocol == "nonoverlap" and not wasb_only:
+        ap.error("Non-overlapping validation requires WASB models")
+    if args.decode is None:
+        args.decode = "concomp" if wasb_only else "dark"
+    if args.top1_only and args.decode != "concomp":
+        ap.error("--top1-only requires --decode concomp")
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     # Use the training grid for newly tagged WASB checkpoints. Older files
     # and graph backends retain their command line overrides and defaults.
@@ -698,22 +731,39 @@ def main():
           f"threshold={args.threshold} samples={len(dataset)} "
           f"weights={args.weights} bn_mode={args.bn_mode} {src}")
 
+    reference = dataset
+    def validation_set(nin, nout):
+        if args.protocol != "nonoverlap":
+            reference.input_context = {5: 1, 7: 2}.get(nin, 0)
+            return reference
+        from .wasb_nonoverlap import make_windows
+        if nin != nout or nin not in (3, 5, 7):
+            raise ValueError(f"Expected symmetric WASB, got {nin} in / {nout} out")
+        ds = make_windows(reference, nin)
+        print(f"nonoverlap stride={nin} windows={len(ds)} real={ds.real_count} "
+              f"pad={len(ds)*nin-ds.real_count}")
+        return ds
+
+    # evaluate('all') consumes each output of an already partitioned dataset.
+    protocol = "all" if args.protocol == "nonoverlap" else args.protocol
+    if args.decode == "concomp":
+        print("matching=" + ("top1" if args.top1_only else "all_candidates"))
     if args.onnx:
         # 导出后的 ONNX 走 CPU。它和训练时的 PyTorch fake-quant 是两套实现，
         # 这一行数字用来回答"导出到 QDQ 有没有失真 / int8 实际掉多少"。
         onnx_norm = eval_norm or args.normalize or "imagenet"
         model = OnnxHeatmapModel(args.onnx, use_gpu=not args.onnx_cpu)
-        dataset.input_context = int(model.sess.get_inputs()[0].shape[1] == 15)
+        dataset = validation_set(model.sess.get_inputs()[0].shape[1] // 3, model.sess.get_outputs()[0].shape[1])
         print(f"onnx provider={model.provider}", flush=True)
         t0 = time.time()
         mm = evaluate(model, dataset, "cpu", mode=args.decode, already_sigmoid=args.already_sigmoid,
-                      protocol=args.protocol, threshold=args.threshold,
+                      protocol=protocol, threshold=args.threshold,
                       workers=args.workers, normalize=onnx_norm,
                       blur_kernel_size=args.dark_blur_kernel, fast_dark=False,
                       progress=args.progress, desc=Path(args.onnx).name,
                       static_suppress=not args.no_static_suppress,
-                      score_mode=args.score_mode,
-                      skip_unusable=args.skip_unusable)
+                      score_mode=args.score_mode, match_candidates=not args.top1_only,
+                      skip_unusable=args.skip_unusable or args.protocol == "nonoverlap")
         print(f"onnx [norm={onnx_norm}] {mm.summary()} ({time.time()-t0:.1f}s)",
               flush=True)
         return
@@ -725,20 +775,21 @@ def main():
         onnx_norm = eval_norm or args.normalize or "imagenet"
         tag = "PTQ" if args.rknn_calib else "QAT"
         import onnx
-        shape = onnx.load(args.rknn).graph.input[0].type.tensor_type.shape.dim
-        dataset.input_context = int(shape[1].dim_value == 15)
+        graph = onnx.load(args.rknn).graph
+        dataset = validation_set(graph.input[0].type.tensor_type.shape.dim[1].dim_value // 3,
+                                 graph.output[0].type.tensor_type.shape.dim[1].dim_value)
         model = RknnHeatmapModel(args.rknn, args.rknn_calib,
                                  target=args.rknn_target,
                                  opt_level=args.rknn_opt_level)
         t0 = time.time()
         mm = evaluate(model, dataset, "cpu", mode=args.decode, already_sigmoid=args.already_sigmoid,
-                      protocol=args.protocol, threshold=args.threshold,
+                      protocol=protocol, threshold=args.threshold,
                       workers=args.workers, normalize=onnx_norm,
                       blur_kernel_size=args.dark_blur_kernel, fast_dark=False,
                       progress=args.progress, desc=f"rknn-{tag}",
                       static_suppress=not args.no_static_suppress,
-                      score_mode=args.score_mode,
-                      skip_unusable=args.skip_unusable)
+                      score_mode=args.score_mode, match_candidates=not args.top1_only,
+                      skip_unusable=args.skip_unusable or args.protocol == "nonoverlap")
         print(f"rknn-{tag} [norm={onnx_norm}] {mm.summary()} "
               f"({time.time()-t0:.1f}s)", flush=True)
         return
@@ -750,26 +801,29 @@ def main():
     for mtype, path, norm in specs:
         model = load_model(mtype, path, device, weights=args.weights,
                            bn_eval=args.bn_mode == "eval", norm=norm)
-        dataset.input_context = int(getattr(model, "_frames_in", 3) == 5)
+        dataset = validation_set(getattr(model, "_frames_in", 3), getattr(model, "_frames_out", 3))
         t0 = time.time()
         clip_records = [] if args.per_clip_out else None
-        m = evaluate(model, dataset, device, mode=args.decode, protocol=args.protocol,
+        m = evaluate(model, dataset, device, mode=args.decode, protocol=protocol,
                      threshold=args.threshold, workers=args.workers,
                      normalize=eval_norm or norm,
                      blur_kernel_size=args.dark_blur_kernel,
                      fast_dark=args.fast_dark,
                      progress=args.progress, desc=Path(path).name,
                      static_suppress=not args.no_static_suppress,
-                     score_mode=args.score_mode,
-                     skip_unusable=args.skip_unusable,
+                     score_mode=args.score_mode, match_candidates=not args.top1_only,
+                     skip_unusable=args.skip_unusable or args.protocol == "nonoverlap",
                      records_out=clip_records)
         results.append((f"{mtype}:{path}", m))
         if clip_records is not None:
-            per = defaultdict(BallMetrics)
+            per = defaultdict(type(m))
             for r in clip_records:
                 clip = dataset._clips[r["clip"]]
                 name = Path(clip["frames"][0]).parent.parent.name
-                per[name].add(r["pred"], r["pred"] is not None, r["gt"], r["gt_vis"])
+                if isinstance(m, CandidateMetrics):
+                    per[name].add_candidates(r["candidates"], r["gt"], r["gt_vis"])
+                else:
+                    per[name].add(r["pred"], r["pred"] is not None, r["gt"], r["gt_vis"])
             ordered = sorted(per.items(), key=lambda kv: kv[1].recall)
             payload = {mtype + ":" + path: {n: cm.summary() for n, cm in ordered}}
             Path(args.per_clip_out).write_text(

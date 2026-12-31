@@ -21,8 +21,9 @@ case "$cmd" in
   export) module=tools.export_wasb_onnx ;;
   qat-export) module=tools.export_wasb_qat_onnx ;;
   calib) module=tools.calib_wasb ;;
+  ptq) export CUDA_VISIBLE_DEVICES=""; module=tools.wasb_ptq ;;
   rknn) module=tools.convert_onnx_rknn; if [[ -x .venv-rknn/bin/python ]]; then py="$PWD/.venv-rknn/bin/python"; fi ;;
-  help|-h|--help) echo "Usage: ./wasb {link|check|verify-grid|test|train|queue|infer|eval|dump|export|qat-export|calib|rknn} [args]"; exit 0 ;;
+  help|-h|--help) echo "Usage: ./wasb {link|check|verify-grid|test|train|queue|infer|eval|dump|export|qat-export|calib|ptq|rknn} [args]"; exit 0 ;;
   *) echo "Unknown command $cmd. See ./wasb help" >&2; exit 2 ;;
 esac
 exec "$py" -m "ball_detect.$module" "$@"

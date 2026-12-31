@@ -1,6 +1,6 @@
 """用 WASB 在训练 clip 上生成 rectifier 训练数据（TrackNetV3 式两阶段）。
 
-对每个 clip 逐帧跑 3-in-1-out 中心热图，DARK 解码 + OnlineTracker（不补帧），
+对每个 clip 按非重叠窗口输出逐帧热图，DARK 解码 + OnlineTracker（不补帧），
 输出：
 
     <out>/<source>/<clip>.csv
@@ -64,7 +64,7 @@ def load_wasb(path: str, device: str):
         sd = d.get("model_state_dict", d)
     sd = {k.replace("hrnet.", ""): v for k, v in sd.items()}
     from ball_detect.models.wasb_checkpoint import from_state
-    model = from_state(sd, frames_out=3).to(device).eval()
+    model = from_state(sd).to(device).eval()
     model.geometry = d.get("geometry") or {}
     print(f"loaded {path} (epoch={d.get('epoch')})", flush=True)
     return model
@@ -127,6 +127,7 @@ def generate_inpaint_mask(pred_y, pred_vis, th_h: float):
 
 def main():
     ap = argparse.ArgumentParser(description="生成 rectifier 训练数据（WASB 预测 + 真实 mask）")
+    ap.add_argument("--protocol", choices=["nonoverlap", "center"], default="nonoverlap")
     ap.add_argument("--weights", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--roots", default=None,
@@ -229,21 +230,39 @@ def main():
             pred_xy = [None] * n
             pred_vis = [0] * n
             with torch.no_grad():
-                for b0 in range(0, len(idxs), args.batch):
-                    bt = idxs[b0:b0 + args.batch]
-                    x = make_batch(frames, bt, model._frames_in).to(device)
+                from ball_detect.engine.temporal_windows import windows
+                width = model._frames_in
+                if args.protocol == "nonoverlap":
+                    ids = [_frame_idx(Path(p).name) for p in clip["frames"]]
+                    groups = list(windows(idxs, width, model._frames_out, ids))
+                else:
+                    groups = [(None, [t]) for t in idxs]
+                for b0 in range(0, len(groups), args.batch):
+                    batch = groups[b0:b0 + args.batch]
+                    if args.protocol == "nonoverlap":
+                        inputs = [frames[t] for ids, _ in batch for t in ids]
+                        bt = range(width // 2, len(inputs), width)
+                    else:
+                        inputs, bt = frames, [real[0] for _, real in batch]
+                    x = make_batch(inputs, bt, width).to(device)
                     out = model(x)
                     if isinstance(out, dict):
                         out = out[0]
-                    hms = torch.sigmoid(out)[:, 1].cpu().numpy()  # 中间帧热图
-                    for k, t in enumerate(bt):
-                        dets = decode_dets(hms[k], args.decode, args.threshold,
-                                           blur_kernel_size=args.dark_blur_kernel)
-                        xy, visi = tracker.update(dets)
-                        if visi:
-                            rx, ry = clip["lb"].model_to_raw(float(xy[0]), float(xy[1]))
-                            pred_xy[t] = (rx, ry)
-                            pred_vis[t] = 1
+                    if out.shape[:2] != (len(batch), model._frames_out):
+                        raise ValueError(f"Unexpected WASB output {out.shape}")
+                    if args.protocol == "center":
+                        mid = model._frames_out // 2
+                        out = out[:, mid:mid+1]
+                    hms = torch.sigmoid(out).cpu().numpy()
+                    for b, (_, real) in enumerate(batch):
+                        for k, t in enumerate(real):
+                            dets = decode_dets(hms[b, k], args.decode, args.threshold,
+                                               blur_kernel_size=args.dark_blur_kernel)
+                            xy, visi = tracker.update(dets)
+                            if visi:
+                                rx, ry = clip["lb"].model_to_raw(float(xy[0]), float(xy[1]))
+                                pred_xy[t] = (rx, ry)
+                                pred_vis[t] = 1
 
             # GT（raw 像素）
             gt_xy, gt_vis = [], []
@@ -269,6 +288,8 @@ def main():
                 rel = Path(clip_path).resolve().relative_to(_abs(root).resolve())
             except ValueError:
                 rel = Path(clip_path.name)
+            if rel == Path("."):
+                rel = Path(Path(clip_path).resolve().name)
             csv_path = src_dir / rel.with_suffix(".csv")
             csv_path.parent.mkdir(parents=True, exist_ok=True)
             with open(csv_path, "w", newline="", encoding="utf-8") as f:
@@ -290,6 +311,7 @@ def main():
             }
             if events:
                 entry["events"] = events
+            entry["protocol"] = args.protocol
             manifest["clips"].append(entry)
             total_frames += n
             if (ci + 1) % 10 == 0:

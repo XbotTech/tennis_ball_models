@@ -84,7 +84,10 @@ def input_indices(clip, start, length, context):
         a, b = _parse_frame_idx(frames[edge]), _parse_frame_idx(frames[index])
         return index if min(a, b) >= 0 and b - a == direction else edge
 
-    return [neighbor(core[0], -1), *core, neighbor(core[-1], 1)]
+    indices = list(core)
+    for _ in range(context):
+        indices = [neighbor(indices[0], -1), *indices, neighbor(indices[-1], 1)]
+    return indices
 
 
 class TrackNetDataset(Dataset):
@@ -95,8 +98,8 @@ class TrackNetDataset(Dataset):
                  sigma: float = 2.5, target_type: str = "heatmap",
                  simcc_split_ratio: float = 2.0, simcc_sigma: float = 6.0,
                  halfpixel: bool = False, input_context: int = 0):
-        if input_context not in (0, 1):
-            raise ValueError("input_context must be 0 or 1")
+        if input_context not in (0, 1, 2):
+            raise ValueError("input_context must be 0, 1 or 2")
         self.input_context = input_context
         self.halfpixel = bool(halfpixel)
         self.root = Path(root)

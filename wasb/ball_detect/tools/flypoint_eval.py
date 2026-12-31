@@ -43,7 +43,7 @@ from torch.utils.data import DataLoader
 from ball_detect.datasets.tracknet import TrackNetDataset
 from ball_detect.datasets.wasb import WasbDataset, find_clips
 from ball_detect.evaluation.heatmap_eval import (EvalDataset, _decode, load_model,
-                                                 run_model)
+                                                 metric_outputs, run_model)
 from ball_detect.utils.dl import worker_init_single_thread
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -83,7 +83,7 @@ def collect_predictions(model, base, set_name: str, device, normalize: str,
 
     recs = []
     for x, _clip_idx, _vis3, _cx3, _cy3, _usable3, idxs in loader:
-        hms = run_model(model, x, device)          # [B, 3, H, W]，已 sigmoid
+        hms = metric_outputs(run_model(model, x, device), 3)          # [B, 3, H, W]，已 sigmoid
         for b in range(x.shape[0]):
             i = int(idxs[b])
             clip_idx, center = base._samples[i]
@@ -330,7 +330,7 @@ def main():
         print(f"\n=== {path} (epoch {epoch}, weights={args.weights}) ===", flush=True)
 
         for ds in [main_ds, *(ds for _, ds in extras)]:
-            ds.input_context = int(model._frames_in == 5)
+            ds.input_context = {5: 1, 7: 2}.get(model._frames_in, 0)
         per_set = {}
         per_set_recs = {}
         main_name = f"main_g{args.games[0]}-{args.games[-1]}"

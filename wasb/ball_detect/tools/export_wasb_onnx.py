@@ -46,7 +46,7 @@ def main() -> int:
     ap.add_argument("--no-sigmoid", action="store_true",
                     help="输出 logits 而不是 sigmoid 概率（量化导出用这个）")
     ap.add_argument("--out-index", type=int, default=None,
-                    help="只输出指定输出通道（线上 protocol=center 用 1）")
+                    help="只输出指定输出通道（三输出中心用 1，五输出中心用 2）")
     ap.add_argument("--batch", type=int, default=1, help="导出的静态 batch（默认 1）")
     ap.add_argument("--dynamic-batch", action="store_true",
                     help="沿用旧行为：batch 维设为动态")

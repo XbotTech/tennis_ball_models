@@ -33,14 +33,7 @@ PY=/mnt/data_7t/chenpeng/miniforge3/envs/swift/bin/python
 
 离线模块复用 V2 正式相机、畸变和带下垂的 129 点网带投影，再调用 TCN 的 pair 函数在 X 为 0 和 10.97 米的位置插值。只在相机解通过、顺序正确且两个点均在图内时输出。单应矩阵回退即使有可显示的网带，也不作为有效三维结果。新增的点不参与原检测器、几何筛选及相机求解，不能帮助救回相机失败的样本。
 
-```bash
-# 使用前一节设置的 PY，从 court_keypoints 目录执行，输出文件或目录需为新路径
-"$PY" inference/court_net18.py data/dataset/images/val/0029_0.jpg --output /tmp/court_demo_18.json
-"$PY" tests/test_net18_snapshot.py data/net18_another_run --workers 8
-"$PY" tests/compare_net18.py data/net18_another_run
-```
-
-已有 V2 结果时可调用 inference.court_net18.extend(keypoints, record, (width, height))，无需再次标定。单图命令用 CPU 完整运行一次检测和标定。依赖同仓库的 tcn 和 COURT_V2_ROOT 指向的 Tennis-Ball 工程，默认 /mnt/data_7t/xiaoshu/code/Tennis-Ball。
+历史 V2 投影和部署一致性检查已移到 Tennis-Ball 的 evaluation/court/，输入为导出的快照和 ONNX。直接训练与推理 18 点模型不经过这条路径。
 
 - inference.jsonl 保存逐图预测，keypoints 保留原 16 点检测结果中的有效点，再追加可用的 17、18。net.net_points 可传给 TCN 的 net_points 字段，net.tcn_input 为两个归一化点加有效位，缺失时为五个零。
 - draft.json 中 points 是原始人工点，suggested_points 仅包含网顶估计。pending 需要独立人工复核，missing 需要人工判断可见性，均不可直接作为新增真值。

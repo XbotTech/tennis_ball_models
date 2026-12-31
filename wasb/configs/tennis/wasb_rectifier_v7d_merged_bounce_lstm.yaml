@@ -91,7 +91,7 @@ output:
 probe:
   enabled: true
   merged: /mnt/data_7t/chenpeng/project/tools/tennis_ball/action_recog_tcn/data/merged_20261010
-  gt_root: /mnt/data_7t/chenpeng/project/tools/Tennis-Ball/testset_labels
+  gt_root: /mnt/data_7t/chenpeng/project/tools/Tennis-Ball_data/testset_labels
   stem: tennis_games_20261010_0006
   bounces: [41]
   radii: [5, 4, 3, 2]

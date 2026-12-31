@@ -101,7 +101,7 @@ def main():
         model = load_model("wasb_ft", path, device, weights=args.weights, bn_eval=True,
                            norm="imagenet")
         for ds in [main_ds, *(ds for _, ds in extras)]:
-            ds.input_context = int(model._frames_in == 5)
+            ds.input_context = {5: 1, 7: 2}.get(model._frames_in, 0)
         t0 = time.time()
         m_main = evaluate(model, main_ds, device, mode="dark", protocol="all",
                           threshold=args.threshold, batch_size=args.batch,

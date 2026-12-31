@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 import torch
-from rknn.api import RKNN
+from ball_detect.evaluation.wasb_nonoverlap import make_windows
 
 from ball_detect.datasets.tracknet import TrackNetDataset
 from ball_detect.datasets.wasb import WasbDataset, find_clips
@@ -20,6 +20,7 @@ INPUT_ZP = -14
 class RknnDeviceModel(torch.nn.Module):
     def __init__(self, path, target="rk3576", input_scale=INPUT_SCALE, input_zp=INPUT_ZP):
         super().__init__()
+        from rknn.api import RKNN
         self.rknn = RKNN(verbose=False)
         if self.rknn.load_rknn(path) != 0:
             raise SystemExit(f"load_rknn failed: {path}")
@@ -41,21 +42,10 @@ class RknnDeviceModel(torch.nn.Module):
         self.rknn.release()
 
 
-class SubsetDataset:
-    def __init__(self, base, n):
-        self.base = base
-        self._samples = base._samples[:n]
-        self._clips = base._clips
-        self.seq_len = base.seq_len
-        self.start = base.start
-        if hasattr(base, "halfpixel"):
-            self.halfpixel = base.halfpixel
-
-    def __len__(self):
-        return len(self._samples)
-
-    def get_eval_sample(self, i):
-        return self.base.get_eval_sample(i)
+def partition(ds, args):
+    if args.limit:
+        ds._samples = ds._samples[:args.limit]
+    return make_windows(ds, args.frames)
 
 
 def run_one(model, ds, normalize, args):
@@ -64,9 +54,9 @@ def run_one(model, ds, normalize, args):
                  batch_size=args.batch, workers=args.workers, normalize=normalize,
                  blur_kernel_size=15, fast_dark=False, traj_fly=True,
                  fly_thresh_vis=10.0, fly_thresh_neg=20.0, fly_max_gap=10,
-                 progress=not args.no_progress, desc=args.tag)
+                 progress=not args.no_progress, desc=args.tag, skip_unusable=True, already_sigmoid=args.already_sigmoid)
     dt = time.time() - t0
-    print(f"[{args.tag}] n={len(ds)} {m.summary()} ({dt:.1f}s)", flush=True)
+    print(f"[{args.tag}] windows={len(ds)} real={ds.real_count} {m.summary()} ({dt:.1f}s)", flush=True)
     return m
 
 
@@ -86,7 +76,23 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--calib", default=None)
     ap.add_argument("--target", default="rk3576")
+    ap.add_argument("--already-sigmoid", action="store_true")
+    ap.add_argument("--halfpixel", action="store_true")
+    ap.add_argument("--frames", type=int, choices=(3, 5, 7),
+                    help="Temporal width, required for compiled RKNN files")
     args = ap.parse_args()
+    if args.kind == "rknn":
+        if args.frames is None:
+            ap.error("--frames is required for compiled RKNN models")
+    else:
+        import onnx
+        graph = onnx.load(args.path).graph
+        channels = graph.input[0].type.tensor_type.shape.dim[1].dim_value
+        width = graph.output[0].type.tensor_type.shape.dim[1].dim_value
+        if width not in (3, 5, 7) or channels != 3 * width or args.frames not in (None, width):
+            ap.error("Expected symmetric WASB input and output widths")
+        args.frames = width
+    print(f"protocol=nonoverlap stride={args.frames}")
 
     if args.kind == "onnx":
         model = OnnxHeatmapModel(args.path)
@@ -99,27 +105,25 @@ def main():
     n_main = 0
     if not args.no_main:
         main_ds = TrackNetDataset(args.data, games=tuple(args.games), seq_len=3,
-                                  height=360, width=640, halfpixel=False)
-        if args.limit:
-            main_ds = SubsetDataset(main_ds, args.limit)
+                                  height=360, width=640, halfpixel=args.halfpixel)
+        main_ds = partition(main_ds, args)
         if len(main_ds) == 0:
             raise SystemExit("main val empty")
-        n_main = len(main_ds)
+        n_main = main_ds.real_count
         results["main"] = run_one(model, main_ds, "imagenet", args)
     elif not args.clip_roots:
         raise SystemExit("--no-main requires --clip-roots")
 
     for i, root in enumerate(args.clip_roots):
         ds = WasbDataset(find_clips([root]), seq_len=3, height=360, width=640,
-                         halfpixel=False)
-        if args.limit:
-            ds = SubsetDataset(ds, args.limit)
+                         halfpixel=args.halfpixel)
+        ds = partition(ds, args)
         name = root.rstrip("/").split("/")[-1]
         results[name] = run_one(model, ds, "rgb", args)
 
     merged = merge_metrics(list(results.values()))
     print(f"[{args.tag}] MERGED {merged.summary()}", flush=True)
-    out = {"tag": args.tag, "kind": args.kind, "path": args.path,
+    out = {"protocol": "nonoverlap", "stride": args.frames, "tag": args.tag, "kind": args.kind, "path": args.path,
            "n_main": n_main, "merged": merged.summary(),
            "sets": {k: v.summary() for k, v in results.items()}}
     if args.out:
