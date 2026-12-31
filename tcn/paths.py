@@ -27,3 +27,12 @@ REFIT = E / "20261230_214914_fulljoint_lWit"
 RELEASE = E / "20261230_223127_isolate_UI4A"
 F = Y = REVIEW / "rect"
 CURRENT = RELEASE / "candidate/A_G.onnx"
+
+# Keep the frozen six-score training baseline (CURRENT) independent of CLI inference.
+INFERENCE_MODEL = Path(
+    os.environ.get(
+        "TCN_EVENT_MODEL",
+        Path(__file__).resolve().parent
+        / "runs/20261231_net_finetune/p0/model_1232/joint4_net3.onnx",
+    )
+).expanduser()

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from infer import decode, load_model
-from models import joint_tcn, p3b
+from models import joint_tcn, net_geometry, p3b
 from paths import CURRENT, REFIT, REVIEW, F, J, S
 from scipy.optimize import linear_sum_assignment
 
@@ -34,7 +34,10 @@ def geometry(net):
         y = np.concatenate(
             [
                 net.run(
-                    ["xyz"], {"tracks": np.ascontiguousarray(x[j : j + 96, :, :13])}
+                    ["xyz"],
+                    net_geometry.inputs(
+                        np.ascontiguousarray(x[j : j + 96, :, :13]), net
+                    ),
                 )[0]
                 for j in range(0, len(x), 96)
             ]
@@ -105,7 +108,11 @@ def main():
         xyv = np.zeros((n, 3), np.float32)
         for i in range(0, len(batch), 64):
             tracks = batch[i : i + 64]
-            outputs = np.concatenate(net.run(None, {"tracks": tracks}), axis=2)
+            # Existing event/geometry metrics intentionally ignore the optional fault channel.
+            scores, xyz, motion = net.run(
+                ["scores", "xyz", "motion_hit"], net_geometry.inputs(tracks, net)
+            )
+            outputs = np.concatenate([scores[:, :, :6], xyz, motion], axis=2)
             for start, track, out in zip(
                 starts[i : i + 64], tracks, outputs, strict=True
             ):

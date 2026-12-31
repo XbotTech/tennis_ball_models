@@ -2,6 +2,10 @@
 
 在仓库根目录执行下列命令，环境配置见[仓库首页](../README.md)。入口 `court` 封装数据准备、训练、评估、推理和导出；训练及导出功能完整保留。代码依赖外部 `ultralytics-main` 工程，详见下文环境变量。
 
+## 8x4090 本地数据副本
+
+[使用本地快照和离线网带上沿两点](NET18.md)。指定 COURT_ROOT 为本工程的 court_keypoints 绝对路径后可使用本地数据和采样计划。图片与权重均为软链接。默认 16 点入口保持原样。
+
 ## 数据与权重
 
 默认根目录为 `/mnt/data_7t/chenpeng/project/tools/tennis_ball/court_keypoints`，也可设置 `COURT_ROOT`。所有数据、权重和实验产物均留在该根目录，不随仓库分发。以下路径相对 `COURT_ROOT`，具体定义见 [paths.py](paths.py)。
@@ -88,3 +92,7 @@ gpu=0
 4. `export.py` 剥离优化器并导出固定批量 768×448、opset 17 的 ONNX，同时写入 `name.source`。`rank.py`、`pt_eval.py`、`verify.py`、`mirror.py`、`check_retry.py` 可对检查点或导出模型做分组评估。
 
 实验目录内的 `jobs/clean`、`jobs/temporal` 保存训练输出；导出文件写入实验目录当前目录。训练写入新目录，不修改 `COURT_ROOT/models` 下的现用权重。
+
+## 网柱上沿两点复核
+
+[训练集与验证集 17、18 号点审核](NET_POSTS_REVIEW.md)包含 732 张原图，按网柱和网带上沿交点标注。审核只写入独立记录，不触发训练。完整的 18 点模型使用独立分支预测网柱上沿，详见[训练、导出与推理](experiments/net18_reviewed_20261228/COURT18.md)。

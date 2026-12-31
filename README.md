@@ -4,9 +4,9 @@
 
 | 模型 | 输入 | 输出 | 入口 |
 | --- | --- | --- | --- |
-| Joint4 合并 TCN | 30 fps 球心轨迹、可见性、场地四角 | 击球、落地、回合、截击和三维轨迹 | [TCN 使用说明](tcn/README.md) |
+| Joint4 合并 TCN | 30 fps 球心轨迹、可见性、场地四角和球网四点 | 击球、落地、回合、截击、下网和三维轨迹 | [TCN 使用说明](tcn/README.md) |
 | SlowFast R50 | 击球附近连续 8 帧的 RGB 裁剪 | 六类技术动作及正反手。结合 TCN 的截击分数可得到八类动作 | [SlowFast 使用说明](slowfast/README.md) |
-| Court keypoints YOLO26m-pose | 768×448 球场图像 | 16 个场地关键点 | [Court keypoints 使用说明](court_keypoints/README.md) |
+| Court keypoints YOLO26m-pose | 768×448 球场图像 | 16 个场地关键点，18 点版本另含左右网柱上沿 | [Court keypoints 使用说明](court_keypoints/README.md) |
 | WASB HRNet 热力图 | 连续 3 帧 640×360 RGB 图像 | 每帧网球热力图及球心位置 | [WASB 使用说明](wasb/README.md) |
 
 ## 首次运行
