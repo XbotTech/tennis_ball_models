@@ -375,4 +375,38 @@ def decode(s, x, models, masks=None, min_start=0, *, joint=False):
                 )
             if bounce[t]:
                 events.append(dict(common, event="bounce", score=float(q[t, 0])))
+    if joint:
+        events = suppress_duplicate_events(events, rallies, radius=10)
     return q[:, :2], events
+
+
+def suppress_duplicate_events(events, rallies, radius):
+    """Keep endpoints and distinct shots, even at a short interval."""
+    keep = set()
+    for j in sorted(range(len(events)), key=lambda k: -events[k]["score"]):
+        event = events[j]
+        t = event["frame_index"]
+        left, right = event["p3_start"], event["p3_end"]
+        if t in (left, right):
+            keep.add(j)
+            continue
+
+        def conflict(k):
+            other = events[k]
+            u = other["frame_index"]
+            if other["p3_start"] != left or other["event"] != event["event"]:
+                return False
+            if abs(u - t) > radius:
+                return False
+            return not any(
+                middle["event"] != event["event"]
+                and min(u, t) < middle["frame_index"] < max(u, t)
+                for middle in events[min(k, j):max(k, j) + 1]
+            )
+
+        nearby = range(max(0, j - 2 * radius), min(len(events), j + 2 * radius + 1))
+        if not any(conflict(k) for k in nearby if k in keep):
+            keep.add(j)
+    out = [e for j, e in enumerate(events) if j in keep]
+    assert set(map(tuple, rallies)) == {(e["p3_start"], e["p3_end"]) for e in out}
+    return out

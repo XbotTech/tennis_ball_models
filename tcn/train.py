@@ -1,4 +1,4 @@
-"""Reproduce the two Joint4 training stages in a new run directory."""
+"""Train Joint4 and the temporal correction, then export the release graph in a new run directory."""
 
 import argparse
 import json
@@ -15,7 +15,7 @@ def main():
     parser.add_argument(
         "--rebuild-features",
         action="store_true",
-        help="Recompute net features and occlusion augmentation from the original windows.",
+        help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
     if not torch.cuda.is_available():
@@ -23,18 +23,15 @@ def main():
     files = [C3, B / "stable_4200.pt", FEATURES / "clip.npz", F / "split.json"]
     for name in ["train_clean", "train_stress"]:
         files.extend([S / (name + ".npy"), M / (name + "_raw.npy")])
-    cache = ["train_feat.npy", "aug_feat.npy", "net_feat.npy"]
-    if args.rebuild_features:
-        files.extend(
-            [
-                F / "train_kin_labels.npy",
-                J / "train_index.json",
-                Y / "train_input.npy",
-                Y / "train_aug.npz",
-            ]
-        )
-    else:
-        files.extend(FEATURES / name for name in cache)
+
+    files.extend(
+        [
+            F / "train_kin_labels.npy",
+            J / "train_index.json",
+            Y / "train_input.npy",
+            Y / "train_aug.npz",
+        ]
+    )
     for p in files:
         if not p.is_file():
             raise FileNotFoundError(p)
@@ -51,20 +48,29 @@ def main():
     import export
     import fit_depth
     import fitnet
+    import netaugment
+    import netdata
 
-    if args.rebuild_features:
-        import netaugment
-        import netdata
-
-        netdata.prepare()
-        netaugment.build()
-    else:
-        for name in cache:
-            Path(name).symlink_to(FEATURES / name)
+    netdata.prepare()
+    netaugment.build()
     fitnet.fit()
     fit_depth.fit()
     export.build("joint4")
-    print(out / "joint4/A_G.onnx")
+    import numpy as np
+    from base import infer, session
+    from release import build_release, build_temporal
+    from temporal import train
+
+    base_model = out / "joint4/A_G.onnx"
+    outputs = infer(
+        session(base_model, True), np.load(Y / "train_input.npy", mmap_mode="r")
+    )
+    np.save("new_train.npy", outputs)
+    del outputs
+    train()
+    prior = build_temporal(base_model, out / "temporal2400.pt", out)
+    build_release(prior, out / "release")
+    print(out / "release/A_G.onnx")
 
 
 if __name__ == "__main__":

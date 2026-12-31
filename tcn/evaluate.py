@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from infer import decode, load_model
 from models import joint_tcn, p3b
-from paths import CURRENT, F, J, S, U
+from paths import CURRENT, REFIT, REVIEW, F, J, S
 from scipy.optimize import linear_sum_assignment
 
 
@@ -69,6 +69,7 @@ def geometry(net):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", type=Path, default=CURRENT)
+    p.add_argument("--split", choices=("val", "test"), default="val")
     p.add_argument("--cuda", action="store_true")
     p.add_argument("--tolerance", type=int, default=5)
     p.add_argument(
@@ -78,15 +79,20 @@ def main():
     if a.tolerance < 0:
         p.error("Negative tolerance")
     net, trees = load_model(a.model, a.cuda)
-    index = json.loads((J / "val_index.json").read_bytes())
-    targets = json.loads((F / "target.json").read_bytes())
-    split = json.loads((F / "split.json").read_bytes())
-    assert (
-        len(index) == 54
-        and set(index) == set(split["val"])
-        and not set(index) & set(split["train"])
+    is_test = a.split == "test"
+    index = json.loads(
+        ((REVIEW / "test_index.json") if is_test else J / "val_index.json").read_bytes()
     )
-    windows = np.load(U / "val_x.npy", mmap_mode="r")
+    targets = json.loads(
+        ((REFIT / "corrected30.json") if is_test else F / "target.json").read_bytes()
+    )
+    split = json.loads((F / "split.json").read_bytes())
+    assert len(index) == (12 if is_test else 54)
+    assert set(index) == (set(targets) if is_test else set(split["val"]))
+    assert set(index).isdisjoint(split["train"])
+    windows = np.load(
+        REVIEW / "test_input.npy" if is_test else F / "val_input.npy", mmap_mode="r"
+    )
     offset = 0
     total = {
         key: np.zeros(3, dtype=int) for key in ("hit", "bounce", "volley", "rallies")
